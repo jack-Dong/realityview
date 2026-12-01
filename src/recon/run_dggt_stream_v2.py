@@ -474,7 +474,7 @@ def run_dggt_stream_v2_scene(
     if win_starts[-1] + window_size < end_frame:
         win_starts.append(max(warmup_start, end_frame - window_size))
 
-    cache = CarvingCausalGaussianCache(max_points=2_200_000, max_age=max(24, history_frames))
+    cache = CarvingCausalGaussianCache(max_points=2_500_000, max_age=max(55, history_frames))
 
     processed_frames: set[int] = set()
     chase_rgb_frames: List[Optional[np.ndarray]] = [None] * num_hi_frames
@@ -597,7 +597,7 @@ def run_dggt_stream_v2_scene(
                     d_local_min = -F.max_pool2d(-d_4d, kernel_size=3, stride=1, padding=1)[0, 0]
                     edge_mask = (d_local_max - d_local_min) > (0.14 * d_m + 0.55)
 
-                    valid_px = (~sky_dil) & (d_m > 1.5) & (d_m < 68.0) & (~edge_mask)
+                    valid_px = (~sky_dil) & (d_m > 0.9) & (d_m < 68.0) & (~edge_mask)
 
                     # DGGT dy_map is RAW LOGITS (static: dy_map < 0.5 per official inference.py)
                     is_dyn_strict = (dy_map[0, s_idx] >= 0.5) | seg_dyn_mask[0, s_idx]
@@ -750,8 +750,8 @@ def run_dggt_stream_v2_scene(
 
     difix_time_sec = 0.0
     refined_list: List[np.ndarray] = []
-    pre_warm = 0.36 if upsample_factor >= 3 else 0.24
-    post_ema = 0.52 if upsample_factor >= 3 else 0.36
+    pre_warm = 0.38 if upsample_factor >= 3 else 0.24
+    post_ema = 0.54 if upsample_factor >= 3 else 0.36
     difix_engine = "none"
     if use_difix_ref and difix3d_root is not None and (difix3d_root / "src" / "pipeline_difix.py").exists():
         t_df0 = time.time()
@@ -764,6 +764,7 @@ def run_dggt_stream_v2_scene(
             chase_w2c=chase_w2c,
             K_chase=K_chase,
             difix3d_root=difix3d_root,
+            ref_refresh_stride=max(1, upsample_factor),
             device=device,
             pre_warm_alpha=pre_warm,
             post_ema_alpha=post_ema,
@@ -810,7 +811,7 @@ def run_dggt_stream_v2_scene(
     warp_err_difix = compute_warp_error(refined_list) if refined_list else -1.0
 
     metrics = {
-        "method": f"Stream-4DGS v3 ({out_fps} FPS Carved Causal DGGT + Per-Cam LiDAR + {difix_engine})",
+        "method": f"Stream-4DGS v5 ({out_fps} FPS Carved Causal DGGT + Per-Cam LiDAR + Keyframe-Anchored {difix_engine})",
         "difix_engine": difix_engine,
         "resolution": f"{chase_cfg.width}x{chase_cfg.height}",
         "scene": scene_dir.name,

@@ -446,12 +446,12 @@ def find_lead_vehicle_distance(
         return None
     inv_ego = np.linalg.inv(ego_to_wds)
 
-    # Precompute cumulative arc length along the curved upcoming path if provided
-    path_xy = None
+    # Precompute cumulative 3D arc length along the curved upcoming path (frame-axis independent!)
+    path_3d = None
     path_cum = None
     if future_ego_pts_wds is not None and len(future_ego_pts_wds) >= 2:
-        path_xy = future_ego_pts_wds[:, :2]
-        seg_d = np.linalg.norm(np.diff(path_xy, axis=0), axis=1)
+        path_3d = future_ego_pts_wds[:, :3]
+        seg_d = np.linalg.norm(np.diff(path_3d, axis=0), axis=1)
         path_cum = np.concatenate([[0.0], np.cumsum(seg_d)])
 
     lead_dist: Optional[float] = None
@@ -468,19 +468,19 @@ def find_lead_vehicle_distance(
         obj_pos = o2w[:3, 3]
         rel_ego = inv_ego @ np.append(obj_pos, 1.0)
         dx, dy = float(rel_ego[0]), float(rel_ego[1])
-        if dx <= 3.0 or dx >= 34.0:
+        if dx <= 4.5 or dx >= 34.0:
             continue
 
-        # Check strict in-lane lateral distance to curved future ego path (< 1.35m)
-        # so parked curb cars & opposite-lane oncoming traffic are never misread as lead cars
-        if path_xy is not None and path_cum is not None:
-            dists = np.linalg.norm(path_xy - obj_pos[:2], axis=1)
+        # Check strict 3D Euclidean distance to curved future ego path (< 1.6m)
+        # Note: W_ds is OpenCV-aligned (+Y down, +Z fwd), so 3D norm avoids axis-order bugs!
+        if path_3d is not None and path_cum is not None:
+            dists = np.linalg.norm(path_3d - obj_pos[None, :], axis=1)
             best_i = int(np.argmin(dists))
-            if float(dists[best_i]) < 1.35 and 5.5 < float(path_cum[best_i]) < 32.0:
+            if float(dists[best_i]) < 1.65 and 5.5 < float(path_cum[best_i]) < 32.0:
                 cand = float(path_cum[best_i])
                 if lead_dist is None or cand < lead_dist:
                     lead_dist = cand
-        elif abs(dy) < 1.35 and dx > 5.5:
+        elif abs(dy) < 1.45 and dx > 5.5:
             if lead_dist is None or dx < lead_dist:
                 lead_dist = dx
     return lead_dist

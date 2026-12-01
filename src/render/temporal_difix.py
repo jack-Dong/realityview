@@ -220,17 +220,20 @@ def run_temporal_difix_ref(
     K_chase: np.ndarray,
     difix3d_root: Path,
     model_id: str = "nvidia/difix_ref",
-    pre_warm_alpha: float = 0.28,
-    post_ema_alpha: float = 0.44,
-    color_sigma: float = 0.085,
+    ref_refresh_stride: int = 3,
+    pre_warm_alpha: float = 0.38,
+    post_ema_alpha: float = 0.54,
+    color_sigma: float = 0.11,
     device: str = "cuda",
 ) -> List[np.ndarray]:
-    """Reference-conditioned 1-step NVIDIA Difix3D+ (`nvidia/difix_ref`) with 3D temporal locking.
+    """Keyframe-anchored reference-conditioned 1-step NVIDIA Difix3D+ (`nvidia/difix_ref`).
 
-    Conditions the multi-view UNet on the REAL captured vehicle FRONT camera frame
-    (`ref_front_frames[t]`) so photorealistic asphalt texture, real vehicles, signage,
-    and lighting transfer directly into the elevated chase-camera render, while 3D
-    depth-guided reprojection warm-start + disocclusion-gated EMA eliminate 30 FPS flicker.
+    - On 10Hz keyframes (`t % ref_refresh_stride == 0`): conditions MV-UNet on the REAL
+      vehicle FRONT camera photo (`ref_front_frames[t]`) to ground real-world lighting,
+      asphalt texture, cars, and signage with ZERO long-term drift.
+    - On 30 FPS intermediate sub-frames (`sub = 1, 2`): conditions MV-UNet on the
+      previous clean chase-camera frame (`prev_out`) so fine textures lock seamlessly
+      at 30 FPS without 10Hz reference jumps!
     """
     from src.compat.torch_shims import install_difix_ref_shims
 
@@ -283,11 +286,16 @@ def run_temporal_difix_ref(
                 cons_w3 = None
                 difix_in_f32 = raw_f32
 
-            # 2) Deterministic 1-step NVIDIA Difix-Ref conditioned on real FRONT camera image
+            # 2) Keyframe-anchored 1-step NVIDIA Difix-Ref:
+            #    - Keyframes (sub=0, 10Hz): real FRONT camera grounds true textures/lighting
+            #    - Sub-frames (sub=1,2, 30fps): prev clean chase frame locks silky temporal continuity!
             new_h = ((orig_h + 7) // 8) * 8
             new_w = ((orig_w + 7) // 8) * 8
             pil_in = Image.fromarray((difix_in_f32 * 255.0).astype(np.uint8))
-            pil_ref = Image.fromarray(ref_front_frames[t])
+            if t == 0 or (t % max(1, ref_refresh_stride) == 0) or prev_out_f32 is None:
+                pil_ref = Image.fromarray(ref_front_frames[t])
+            else:
+                pil_ref = Image.fromarray((prev_out_f32 * 255.0).astype(np.uint8))
             if pil_in.size != (new_w, new_h):
                 pil_in = pil_in.resize((new_w, new_h), Image.Resampling.LANCZOS)
             if pil_ref.size != (new_w, new_h):
