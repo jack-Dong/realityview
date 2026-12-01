@@ -1,0 +1,53 @@
+# Reality View 4DGS Reproduction Configuration
+# Dataset: nuScenes v1.0-mini (6 surround cameras, 10Hz interpolated)
+
+dataset:
+  name: nuscenes
+  split: v1.0-mini
+  raw_url: "https://www.nuscenes.org/data/v1.0-mini.tgz"
+  interpolate_N: 4  # 2Hz keyframes -> 10Hz synchronized frames
+  fps: 10
+  # 3 diverse dynamic daytime scenes from nuScenes v1.0-mini:
+  #   000 (scene-0061): dist=91.6m  - Intersection left turn, following a van, construction
+  #   001 (scene-0103): dist=117.9m - Multi-agent city street, turning car, pedestrians & cyclist
+  #   005 (scene-0796): dist=237.0m - High-speed intersection crossing, bus & overtaking car
+  scene_indices: [0, 1, 5]
+  max_frames_per_scene: 60  # 6 seconds @ 10Hz per clip (smooth chase-cam & fast Colab turnaround)
+
+chase_camera:
+  # Virtual Tesla Reality View drone camera in ego vehicle frame
+  # nuScenes ego frame: +X forward, +Y left, +Z up, Z=0 at ground
+  back_offset_m: 6.5       # meters behind ego rear axle
+  side_offset_m: 0.0       # lateral offset (0 = centered)
+  height_m: 3.8            # meters above ground
+  look_ahead_m: 14.0       # look-at point ahead of ego
+  look_height_m: 0.8       # look-at height above ground
+  fov_deg: 68.0            # horizontal field of view
+  width: 960
+  height: 540
+  smooth_sigma: 2.0        # temporal Gaussian smoothing (frames) for cinematic gimbal stability
+
+dggt:
+  hf_repo: "xiaomi-research/dggt"
+  ckpt_nuscenes: "model_latest_nuscenes.pt"
+  ckpt_difix: "model_difix.pkl"
+  input_views: 3           # Front 3 surround cameras (CAM_FRONT, CAM_FRONT_LEFT, CAM_FRONT_RIGHT)
+  window_size: 8           # Frames per streaming sliding window (3 views * 8 frames = 24 views/pass)
+  window_stride: 4         # Overlap stride for streaming 4DGS synthesis
+  use_difix: true          # Run 1-step Difix refinement on rendered chase view
+
+omnire:
+  config_file: "configs/omnire_nuscenes_6v.yaml"
+  num_iters: 12000         # Fast high-quality Colab schedule (~10-15 min/scene on L4/A100)
+  downscale: 2             # 1600x900 -> 800x450 training resolution (sharp + fits 24GB L4 easily)
+
+overlay:
+  future_horizon_sec: 4.0  # FSD blue trajectory ribbon lookahead
+  ribbon_width_m: 1.55     # Slightly narrower than lane width
+  ground_z_offset_m: 0.06  # Lift ribbon slightly above Z=0 to avoid z-fighting with road
+  depth_bias_m: 0.35       # Tolerance for depth-aware occlusion against 4DGS depth buffer
+  draw_ego_car: true
+  draw_trajectory: true
+  draw_nav_arrows: true
+  draw_target_boxes: true
+  draw_hud: true

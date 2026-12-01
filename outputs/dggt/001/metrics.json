@@ -1,0 +1,10 @@
+{
+  "method": "DGGT (Feed-Forward Streaming 4DGS)",
+  "scene": "001",
+  "num_frames": 60,
+  "input_views": 3,
+  "window_size": 3,
+  "recon_time_sec": 144.0,
+  "fps_recon": 0.42,
+  "difix_time_sec": 221.23
+}

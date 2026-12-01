@@ -1,0 +1,235 @@
+seed: 0
+trainer:
+  type: models.trainers.MultiTrainer
+  optim:
+    num_iters: 6000
+    use_grad_scaler: false
+    cache_buffer_freq: 2000
+  render:
+    near_plane: 0.1
+    far_plane: 10000000000.0
+    antialiased: false
+    packed: false
+    absgrad: true
+    sparse_grad: false
+    batch_size: 1
+  losses:
+    rgb:
+      w: 0.8
+    ssim:
+      w: 0.2
+    mask:
+      w: 0.05
+      opacity_loss_type: bce
+    depth:
+      w: 0.01
+      inverse_depth: false
+      normalize: false
+      loss_type: l1
+    affine:
+      w: 1.0e-05
+  res_schedule:
+    double_steps: 250
+    downscale_times: 2
+  gaussian_optim_general_cfg:
+    xyz:
+      lr: 0.00016
+      lr_final: 1.6e-06
+      scale_factor: scene_radius
+    sh_dc:
+      lr: 0.0025
+    sh_rest:
+      lr: 0.000125
+    opacity:
+      lr: 0.05
+    scaling:
+      lr: 0.005
+    rotation:
+      lr: 0.001
+  gaussian_ctrl_general_cfg:
+    warmup_steps: 400
+    reset_alpha_interval: 3000
+    refine_interval: 100
+    sh_degree_interval: 1000
+    n_split_samples: 2
+    reset_alpha_value: 0.01
+    densify_grad_thresh: 0.00035
+    densify_size_thresh: 0.002
+    cull_alpha_thresh: 0.005
+    cull_scale_thresh: 0.5
+    cull_screen_size: 0.15
+    split_screen_size: 0.05
+    stop_screen_size_at: 3000
+    stop_split_at: 3900
+    sh_degree: 3
+model:
+  Background:
+    type: models.gaussians.VanillaGaussians
+    init:
+      from_lidar:
+        num_samples: 350000
+        return_color: true
+      near_randoms: 50000
+      far_randoms: 50000
+    reg:
+      sharp_shape_reg:
+        w: 1.0
+        step_interval: 10
+        max_gauss_ratio: 10.0
+  RigidNodes:
+    type: models.nodes.RigidNodes
+    init:
+      instance_max_pts: 5000
+      only_moving: true
+      traj_length_thres: 1.0
+    ctrl:
+      cull_scale_thresh: 0.1
+      stop_screen_size_at: 12000
+      stop_split_at: 4200
+      cull_out_of_bound: true
+      densify_grad_thresh: 0.00025
+    reg:
+      sharp_shape_reg:
+        w: 1.0
+        step_interval: 10
+        max_gauss_ratio: 10.0
+      temporal_smooth_reg:
+        trans:
+          w: 0.01
+          smooth_range: 5
+    optim:
+      ins_rotation:
+        lr: 1.0e-05
+        lr_final: 5.0e-06
+      ins_translation:
+        lr: 0.0005
+        lr_final: 0.0001
+  DeformableNodes:
+    type: models.nodes.DeformableNodes
+    init:
+      instance_max_pts: 4000
+      only_moving: true
+      traj_length_thres: 0.5
+    networks:
+      D: 6
+      W: 192
+      embed_dim: 16
+      x_multires: 10
+      t_multires: 10
+      deform_quat: true
+      deform_scale: false
+    ctrl:
+      reset_alpha_value: 0.1
+      cull_scale_thresh: 0.1
+      stop_screen_size_at: 12000
+      stop_split_at: 4200
+      sh_degree: 3
+      cull_out_of_bound: false
+      use_deformgs_for_nonrigid: true
+      use_deformgs_after: 2500
+      stop_optimizing_canonical_xyz: true
+    reg:
+      sharp_shape_reg:
+        w: 1.0
+        step_interval: 10
+        max_gauss_ratio: 10.0
+      out_of_bound_loss:
+        w: 1.0
+        stop_after: 12000
+      temporal_smooth_reg:
+        trans:
+          w: 0.01
+          smooth_range: 5
+    optim:
+      xyz:
+        lr: 0.00016
+        lr_final: 1.6e-06
+        scale_factor: 2.0
+      embedding:
+        lr: 0.001
+        lr_final: 0.0001
+      deform_network:
+        lr: 0.0016
+        lr_final: 0.00016
+        scale_factor: 5.0
+      ins_rotation:
+        lr: 1.0e-05
+        lr_final: 5.0e-06
+      ins_translation:
+        lr: 0.0005
+        lr_final: 0.0001
+  Sky:
+    type: models.modules.EnvLight
+    params:
+      resolution: 1024
+    optim:
+      all:
+        lr: 0.01
+  Affine:
+    type: models.modules.AffineTransform
+    params:
+      embedding_dim: 4
+      base_mlp_layer_width: 64
+      pixel_affine: false
+    optim:
+      all:
+        lr: 1.0e-05
+        weight_decay: 1.0e-06
+  CamPose:
+    type: models.modules.CameraOptModule
+    optim:
+      all:
+        lr: 1.0e-05
+        weight_decay: 1.0e-06
+render:
+  fps: 10
+  render_full: false
+  render_test: false
+  vis_lidar: false
+  vis_sky: false
+  vis_error: false
+logging:
+  vis_freq: 6000
+  print_freq: 500
+  saveckpt_freq: 12000
+  save_seperate_video: true
+data:
+  data_root: /content/realityview/data/nuscenes/processed_10Hz/mini
+  dataset: nuscenes
+  scene_idx: 0
+  start_timestep: 0
+  end_timestep: 59
+  preload_device: cpu
+  pixel_source:
+    type: datasets.nuscenes.nuscenes_sourceloader.NuScenesPixelSource
+    cameras:
+    - 0
+    - 1
+    - 2
+    - 3
+    - 4
+    - 5
+    downscale_when_loading:
+    - 3
+    - 3
+    - 3
+    - 3
+    - 3
+    - 3
+    downscale: 1
+    undistort: false
+    test_image_stride: 0
+    load_sky_mask: true
+    load_dynamic_mask: true
+    load_objects: true
+    load_smpl: false
+    sampler:
+      buffer_downscale: 8
+      buffer_ratio: 0.5
+      start_enhance_weight: 3
+  lidar_source:
+    type: datasets.nuscenes.nuscenes_sourceloader.NuScenesLiDARSource
+    load_lidar: true
+    lidar_downsample_factor: 4
+    lidar_percentile: 0.02
+log_dir: /content/realityview/outputs/omnire/000/train_logs

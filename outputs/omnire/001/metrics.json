@@ -1,0 +1,12 @@
+{
+  "method": "OmniRe (6V End-to-End 4DGS Optimization)",
+  "scene": "001",
+  "num_frames": 60,
+  "num_iters": 6000,
+  "downscale": 3,
+  "train_time_sec": 1386.08,
+  "render_time_sec": 23.87,
+  "fps_render": 2.51,
+  "front_psnr": 27.057,
+  "front_ssim": 0.8658
+}

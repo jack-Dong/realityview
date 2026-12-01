@@ -1,0 +1,29 @@
+{
+  "scene": "005",
+  "num_frames": 60,
+  "dggt": {
+    "method": "DGGT (Feed-Forward Streaming 4DGS)",
+    "scene": "005",
+    "num_frames": 60,
+    "input_views": 3,
+    "window_size": 3,
+    "recon_time_sec": 143.35,
+    "fps_recon": 0.42,
+    "difix_time_sec": 215.63,
+    "front_psnr": 21.583,
+    "front_ssim": 0.7228,
+    "sim3_align_err_m": 0.3493
+  },
+  "omnire": {
+    "method": "OmniRe (6V End-to-End 4DGS Optimization)",
+    "scene": "005",
+    "num_frames": 60,
+    "num_iters": 6000,
+    "downscale": 3,
+    "train_time_sec": 1457.76,
+    "render_time_sec": 24.14,
+    "fps_render": 2.49,
+    "front_psnr": 23.978,
+    "front_ssim": 0.741
+  }
+}

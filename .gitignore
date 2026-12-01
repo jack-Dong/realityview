@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+.DS_Store
+data/
+pretrained/
+third_party/
+outputs/**/*.mp4
+outputs/**/*.png
+outputs/**/*.jpg
+outputs/**/*.npy
+*.tar.gz
+*.pth
+*.pt
+*.pkl

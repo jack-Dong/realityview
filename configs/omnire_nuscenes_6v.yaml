@@ -1,0 +1,204 @@
+# Custom DriveStudio 6V 4DGS configuration for nuScenes (Colab L4/A100 optimized)
+# Uses Background (Static 3DGS) + RigidNodes (Vehicles) + DeformableNodes (Pedestrians/Cyclists) + Sky + Affine
+# Avoids gated SMPL registration dependency while preserving full 4D dynamic reconstruction.
+
+seed: 0
+dataset: nuscenes/6cams
+
+trainer:
+  type: models.trainers.MultiTrainer
+  optim:
+    num_iters: 12000
+    use_grad_scaler: false
+    cache_buffer_freq: 2000
+  render:
+    near_plane: 0.1
+    far_plane: 10000000000.0
+    antialiased: false
+    packed: false
+    absgrad: true
+    sparse_grad: false
+    batch_size: 1
+  losses:
+    rgb:
+      w: 0.8
+    ssim:
+      w: 0.2
+    mask:
+      w: 0.05
+      opacity_loss_type: bce
+    depth:
+      w: 0.01
+      inverse_depth: False
+      normalize: False
+      loss_type: l1
+    affine:
+      w: 0.00001
+  res_schedule:
+    double_steps: 250
+    downscale_times: 2
+  gaussian_optim_general_cfg:
+    xyz:
+      lr: 1.6e-04
+      lr_final: 1.6e-06
+      scale_factor: scene_radius
+    sh_dc:
+      lr: 0.0025
+    sh_rest:
+      lr: 0.000125
+    opacity:
+      lr: 0.05
+    scaling:
+      lr: 0.005
+    rotation:
+      lr: 0.001
+  gaussian_ctrl_general_cfg:
+    warmup_steps: 400
+    reset_alpha_interval: 3000
+    refine_interval: 100
+    sh_degree_interval: 1000
+    n_split_samples: 2
+    reset_alpha_value: 0.01
+    densify_grad_thresh: 0.00035
+    densify_size_thresh: 0.002
+    cull_alpha_thresh: 0.005
+    cull_scale_thresh: 0.5
+    cull_screen_size: 0.15
+    split_screen_size: 0.05
+    stop_screen_size_at: 3000
+    stop_split_at: 8500
+    sh_degree: 3
+
+model:
+  Background:
+    type: models.gaussians.VanillaGaussians
+    init:
+      from_lidar:
+        num_samples: 600_000
+        return_color: True
+      near_randoms: 80_000
+      far_randoms: 80_000
+    reg:
+      sharp_shape_reg:
+        w: 1.0
+        step_interval: 10
+        max_gauss_ratio: 10.0
+  RigidNodes:
+    type: models.nodes.RigidNodes
+    init:
+      instance_max_pts: 5000
+      only_moving: true
+      traj_length_thres: 1.0
+    ctrl:
+      cull_scale_thresh: 0.1
+      stop_screen_size_at: 12000
+      stop_split_at: 9000
+      cull_out_of_bound: true
+      densify_grad_thresh: 0.00025
+    reg:
+      sharp_shape_reg:
+        w: 1.0
+        step_interval: 10
+        max_gauss_ratio: 10.0
+      temporal_smooth_reg:
+        trans:
+          w: 0.01
+          smooth_range: 5
+    optim:
+      ins_rotation:
+        lr: 0.00001
+        lr_final: 0.000005
+      ins_translation:
+        lr: 0.0005
+        lr_final: 0.0001
+  DeformableNodes:
+    type: models.nodes.DeformableNodes
+    init:
+      instance_max_pts: 4000
+      only_moving: true
+      traj_length_thres: 0.5
+    networks:
+      D: 6
+      W: 192
+      embed_dim: 16
+      x_multires: 10
+      t_multires: 10
+      deform_quat: True
+      deform_scale: False
+    ctrl:
+      reset_alpha_value: 0.1
+      cull_scale_thresh: 0.1
+      stop_screen_size_at: 12000
+      stop_split_at: 9000
+      sh_degree: 3
+      cull_out_of_bound: false
+      use_deformgs_for_nonrigid: True
+      use_deformgs_after: 2500
+      stop_optimizing_canonical_xyz: True
+    reg:
+      sharp_shape_reg:
+        w: 1.0
+        step_interval: 10
+        max_gauss_ratio: 10.0
+      out_of_bound_loss:
+        w: 1.0
+        stop_after: 12000
+      temporal_smooth_reg:
+        trans:
+          w: 0.01
+          smooth_range: 5
+    optim:
+      xyz:
+        lr: 1.6e-04
+        lr_final: 1.6e-06
+        scale_factor: 2.0
+      embedding:
+        lr: 0.001
+        lr_final: 0.0001
+      deform_network:
+        lr: 1.6e-03
+        lr_final: 1.6e-04
+        scale_factor: 5.0
+      ins_rotation:
+        lr: 0.00001
+        lr_final: 0.000005
+      ins_translation:
+        lr: 0.0005
+        lr_final: 0.0001
+  Sky:
+    type: models.modules.EnvLight
+    params:
+      resolution: 1024
+    optim:
+      all:
+        lr: 0.01
+  Affine:
+    type: models.modules.AffineTransform
+    params:
+      embedding_dim: 4
+      base_mlp_layer_width: 64
+      pixel_affine: False
+    optim:
+      all:
+        lr: 1.0e-5
+        weight_decay: 1.0e-6
+  CamPose:
+    type: models.modules.CameraOptModule
+    optim:
+      all:
+        lr: 1.0e-5
+        weight_decay: 1.0e-6
+
+render:
+  fps: 10
+  render_full: False
+  render_test: False
+  vis_lidar: False
+  vis_sky: False
+  vis_error: False
+
+logging:
+  vis_freq: 6000
+  print_freq: 500
+  saveckpt_freq: 12000
+  save_seperate_video: True
