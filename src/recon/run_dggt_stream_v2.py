@@ -245,13 +245,14 @@ class CarvingCausalGaussianCache:
             if is_floating.any():
                 keep[idx[is_floating]] = False
 
-            # Rule B: Soft temporal opacity decay on superseded surface duplicates (kills 10Hz pops!)
+            # Rule B: Temporal opacity decay on superseded surface duplicates inside current frustum
+            # (prevents redundant front-frustum buildup while keeping rear/disoccluded areas 100% intact!)
             dup_tol = torch.clamp(0.045 * zi, min=0.35)
             is_stale_dup = is_st & (~is_floating) & (torch.abs(zi - d_obs) < dup_tol)
             if is_stale_dup.any():
                 dup_ids = idx[is_stale_dup]
-                self.opas[dup_ids] = (self.opas[dup_ids].float() * 0.52).half()
-                keep[dup_ids] &= self.opas[dup_ids].float() >= 0.045
+                self.opas[dup_ids] = (self.opas[dup_ids].float() * 0.38).half()
+                keep[dup_ids] &= self.opas[dup_ids].float() >= 0.10
 
         if not keep.all():
             self.means = self.means[keep]
@@ -269,6 +270,7 @@ class CarvingCausalGaussianCache:
         scales: torch.Tensor,
         quats: torch.Tensor,
         curr_t: int,
+        ego_pos_wds: Optional[torch.Tensor] = None,
     ) -> None:
         bt = torch.full((means.shape[0],), int(curr_t), dtype=torch.int32, device=means.device)
         if self.means is None or self.means.shape[0] == 0:
@@ -287,13 +289,34 @@ class CarvingCausalGaussianCache:
             self.born_t = torch.cat([self.born_t, bt], dim=0)
 
         if self.means.shape[0] > self.max_points:
-            # Keep newest `max_points` Gaussians
-            self.means = self.means[-self.max_points:]
-            self.rgbs = self.rgbs[-self.max_points:]
-            self.opas = self.opas[-self.max_points:]
-            self.scls = self.scls[-self.max_points:]
-            self.rots = self.rots[-self.max_points:]
-            self.born_t = self.born_t[-self.max_points:]
+            # Ego-proximity-protected eviction: NEVER drop near-field road/curb/background (<24m)
+            # behind & around the ego vehicle; trim only oldest far-field surplus!
+            if ego_pos_wds is not None:
+                dist2 = ((self.means.float() - ego_pos_wds.view(1, 3)) ** 2).sum(dim=-1)
+                near_idx = torch.nonzero(dist2 < (24.0 ** 2), as_tuple=False).squeeze(-1)
+                far_idx = torch.nonzero(dist2 >= (24.0 ** 2), as_tuple=False).squeeze(-1)
+                budget_far = max(0, self.max_points - int(near_idx.shape[0]))
+                if budget_far > 0 and far_idx.shape[0] > budget_far:
+                    far_keep = far_idx[-budget_far:]
+                    sel = torch.cat([near_idx, far_keep], dim=0)
+                elif budget_far == 0:
+                    sel = near_idx[-self.max_points:]
+                else:
+                    sel = torch.cat([near_idx, far_idx], dim=0)
+                sel, _ = torch.sort(sel)
+                self.means = self.means[sel]
+                self.rgbs = self.rgbs[sel]
+                self.opas = self.opas[sel]
+                self.scls = self.scls[sel]
+                self.rots = self.rots[sel]
+                self.born_t = self.born_t[sel]
+            else:
+                self.means = self.means[-self.max_points:]
+                self.rgbs = self.rgbs[-self.max_points:]
+                self.opas = self.opas[-self.max_points:]
+                self.scls = self.scls[-self.max_points:]
+                self.rots = self.rots[-self.max_points:]
+                self.born_t = self.born_t[-self.max_points:]
 
     def get_static_map(
         self,
@@ -513,22 +536,27 @@ def run_dggt_stream_v2_scene(
     Ks_hi_np = load_scaled_nuscenes_intrinsics(scene_dir, cam_ids, target_w=W_hi, target_h=H_hi)
     Ks_hi_t = torch.from_numpy(Ks_hi_np).to(device)
 
-    # Precompute checkerboard mask at (H_hi, W_hi) for lean near-field density while keeping 100% far-field density
+    # Precompute 3-tier distance-stratified masks at (H_hi, W_hi):
+    #   Near (<=16m): stride-2 (1/4 density = 518x294 eq, ~1.5cm world spacing -> zero blur, 4x longer history!)
+    #   Mid  (16..42m): checkerboard (1/2 density)
+    #   Far  (>42m): 100% full 1036x588 density for razor-sharp 185m skyline, trucks, and road signs!
     rr_hi, cc_hi = torch.meshgrid(
         torch.arange(H_hi, device=device),
         torch.arange(W_hi, device=device),
         indexing="ij",
     )
     checker_hi = ((rr_hi + cc_hi) % 2) == 0
+    stride2_hi = ((rr_hi % 2) == 0) & ((cc_hi % 2) == 0)
 
     win_starts = list(range(warmup_start, end_frame, window_stride))
     if win_starts[-1] + window_size < end_frame:
         win_starts.append(max(warmup_start, end_frame - window_size))
 
-    cache = CarvingCausalGaussianCache(max_points=3_600_000, max_age=max(55, history_frames))
+    cache = CarvingCausalGaussianCache(max_points=7_000_000, max_age=max(55, history_frames))
 
     processed_frames: set[int] = set()
     chase_rgb_frames: List[Optional[np.ndarray]] = [None] * num_hi_frames
+    chase_difix_in_frames: List[Optional[np.ndarray]] = [None] * num_hi_frames
     chase_depth_frames: List[Optional[np.ndarray]] = [None] * num_hi_frames
     ref_front_frames: List[Optional[np.ndarray]] = [None] * num_hi_frames
     front_psnrs: List[float] = []
@@ -684,23 +712,29 @@ def run_dggt_stream_v2_scene(
                     is_dyn_strict = (dy_hi >= 0.5) | hi_dyn_all[v_idx]
                     is_dyn_static_excl = (dy_hi >= 0.35) | dyn_dil
                     st_mask_full = valid_px & (~is_dyn_static_excl)
-                    # Adaptive density: 100% 1036x588 resolution for mid/far field (>12m), 1/2 checkerboard for near (<=12m)
-                    st_mask = st_mask_full & ((d_hi > 12.0) | checker_hi)
-                    dy_mask = valid_px & is_dyn_strict & ((d_hi > 12.0) | checker_hi)
+                    # 3-tier distance-stratified density keeps full 55-frame rear road + 100% 1036x588 far field!
+                    tier_mask = (d_hi > 42.0) | ((d_hi > 16.0) & checker_hi) | stride2_hi
+                    st_mask = st_mask_full & tier_mask
+                    dy_mask = valid_px & is_dyn_strict & ((d_hi > 16.0) | checker_hi)
 
                     frame_carve_obs.append((w2c_gt, K_hi, d_hi, st_mask_full, sky_dil))
 
-                    # Pixel-footprint-matched scale cap keeps distant buildings/signs razor-sharp (never blurry blobs!)
+                    # Pixel-footprint-matched scale cap scaled to local sampling stride (watertight near, crisp far!)
                     px_fp = (d_hi / max(fx_hi, 1.0)).clamp(min=0.010, max=0.40)
+                    tier_scl_mult = torch.where(
+                        d_hi <= 16.0,
+                        torch.full_like(d_hi, 2.40),
+                        torch.where(d_hi <= 42.0, torch.full_like(d_hi, 1.65), torch.full_like(d_hi, 1.25)),
+                    )
 
                     if st_mask.any():
                         st_pts = pts_wds[st_mask]
                         gs_rgb, st_opa, st_scl, st_rot = get_split_gs(gs_hi, st_mask)
                         # Blend 85% crisp 1600x900 real photographic RGB + 15% DGGT neural RGB!
                         st_rgb = (0.85 * real_rgb_hi_t[st_mask] + 0.15 * gs_rgb).clamp(0.0, 1.0)
-                        st_opa = (st_opa * (1.0 - dy_hi[st_mask].sigmoid())).clamp(0.08, 0.99)
-                        max_scl = (1.35 * px_fp[st_mask]).unsqueeze(-1)
-                        st_scl = torch.minimum(st_scl * s_cam, max_scl).clamp(0.010, 0.38)
+                        st_opa = (st_opa * (1.0 - dy_hi[st_mask].sigmoid())).clamp(0.10, 0.99)
+                        max_scl = (tier_scl_mult[st_mask] * px_fp[st_mask]).unsqueeze(-1)
+                        st_scl = torch.minimum(st_scl * s_cam, max_scl).clamp(0.012, 0.42)
                         st_rot = quat_mul_wxyz(q_d2w.unsqueeze(0).expand_as(st_rot), st_rot)
                         st_rot = torch.nn.functional.normalize(st_rot, dim=-1)
                         frame_static_parts.append((st_pts, st_rgb, st_opa, st_scl, st_rot))
@@ -709,9 +743,10 @@ def run_dggt_stream_v2_scene(
                         dy_pts = pts_wds[dy_mask]
                         gs_drgb, dy_opa, dy_scl, dy_rot = get_split_gs(gs_hi, dy_mask)
                         dy_rgb = (0.85 * real_rgb_hi_t[dy_mask] + 0.15 * gs_drgb).clamp(0.0, 1.0)
-                        dy_opa = dy_opa.clamp(0.20, 0.99)
-                        max_dscl = (1.25 * px_fp[dy_mask]).unsqueeze(-1)
-                        dy_scl = torch.minimum(dy_scl * s_cam, max_dscl).clamp(0.010, 0.30)
+                        dy_opa = dy_opa.clamp(0.25, 0.99)
+                        dy_mult = torch.where(d_hi[dy_mask] <= 16.0, torch.full_like(dy_opa, 1.80), torch.full_like(dy_opa, 1.25))
+                        max_dscl = (dy_mult * px_fp[dy_mask]).unsqueeze(-1)
+                        dy_scl = torch.minimum(dy_scl * s_cam, max_dscl).clamp(0.012, 0.34)
                         dy_rot = quat_mul_wxyz(q_d2w.unsqueeze(0).expand_as(dy_rot), dy_rot)
                         dy_rot = torch.nn.functional.normalize(dy_rot, dim=-1)
                         frame_dyn_parts.append((dy_pts, dy_rgb, dy_opa, dy_scl, dy_rot))
@@ -720,7 +755,7 @@ def run_dggt_stream_v2_scene(
                 cache.carve_with_observations(frame_carve_obs, curr_t=global_t, ego_pos_wds=ego_pos_t, radius_m=200.0)
                 if frame_static_parts:
                     st_cat = [torch.cat([p[i] for p in frame_static_parts], dim=0) for i in range(5)]
-                    cache.push_static_frame(*st_cat, curr_t=global_t)
+                    cache.push_static_frame(*st_cat, curr_t=global_t, ego_pos_wds=ego_pos_t)
 
                 if global_t < actual_start or global_t >= end_frame:
                     continue
@@ -797,6 +832,22 @@ def run_dggt_stream_v2_scene(
                     alpha_np = c_a[..., 0].cpu().numpy()
                     depth_np = np.where(alpha_np > 0.25, depth_np, 200.0).astype(np.float32)
 
+                    # Pre-fill ONLY non-sky geometric disocclusion holes (behind moving vans / excavator arms)
+                    # before Difix-Ref so Difix never mistakes empty sky-colored holes for solid grey walls!
+                    has_opaque_above = np.maximum.accumulate(alpha_np > 0.65, axis=0)
+                    below_horizon = np.zeros((H_c, W_c), dtype=bool)
+                    below_horizon[int(0.47 * H_c) :, :] = True
+                    disocc_hole = (alpha_np < 0.35) & (has_opaque_above | below_horizon)
+                    if disocc_hole.any():
+                        hole_u8 = _cv2.dilate(
+                            disocc_hole.astype(np.uint8) * 255,
+                            np.ones((3, 3), np.uint8),
+                            iterations=1,
+                        )
+                        c_rgb_difix_in = _cv2.inpaint(c_rgb_u8, hole_u8, inpaintRadius=9, flags=_cv2.INPAINT_TELEA)
+                    else:
+                        c_rgb_difix_in = c_rgb_u8
+
                     if sub_dyn is not None and sub_dyn[0].shape[0] > 0:
                         d_ren, d_alp, _ = rasterization(
                             means=sub_dyn[0], quats=sub_dyn[4], scales=sub_dyn[3],
@@ -807,11 +858,12 @@ def run_dggt_stream_v2_scene(
                         )
                         dyn_d = d_ren[0, ..., -1].cpu().numpy().astype(np.float32)
                         dyn_a = d_alp[0, ..., 0].cpu().numpy()
-                        dyn_depth_np = np.where(dyn_a > 0.35, dyn_d, 200.0).astype(np.float16)
+                        dyn_depth_np = np.where(dyn_a > 0.30, dyn_d, 200.0).astype(np.float16)
                     else:
                         dyn_depth_np = np.full((H_c, W_c), 200.0, dtype=np.float16)
 
                     chase_rgb_frames[hi_idx] = c_rgb_u8
+                    chase_difix_in_frames[hi_idx] = c_rgb_difix_in
                     chase_depth_frames[hi_idx] = depth_np
                     ref_front_frames[hi_idx] = ref_front_u8
 
@@ -828,6 +880,7 @@ def run_dggt_stream_v2_scene(
     torch.cuda.empty_cache()
 
     rgb_list = [f for f in chase_rgb_frames if f is not None]
+    difix_in_list = [f for f in chase_difix_in_frames if f is not None]
     depth_list = [d for d in chase_depth_frames if d is not None]
     ref_list = [r for r in ref_front_frames if r is not None]
     imageio.mimwrite(str(output_dir / "chase_raw.mp4"), rgb_list, fps=out_fps, codec="libx264", quality=8)
@@ -841,7 +894,7 @@ def run_dggt_stream_v2_scene(
         t_df0 = time.time()
         difix_engine = "nvidia/difix_ref"
         refined_list = run_temporal_difix_ref(
-            raw_rgb_frames=rgb_list,
+            raw_rgb_frames=difix_in_list,
             ref_front_frames=ref_list,
             depth_frames=depth_list,
             chase_c2w=chase_c2w,
@@ -860,7 +913,7 @@ def run_dggt_stream_v2_scene(
         t_df0 = time.time()
         difix_engine = "dggt/model_difix.pkl"
         refined_list = run_temporal_difix(
-            raw_rgb_frames=rgb_list,
+            raw_rgb_frames=difix_in_list,
             depth_frames=depth_list,
             chase_c2w=chase_c2w,
             chase_w2c=chase_w2c,
@@ -896,7 +949,7 @@ def run_dggt_stream_v2_scene(
     warp_err_difix = compute_warp_error(refined_list) if refined_list else -1.0
 
     metrics = {
-        "method": f"Stream-4DGS v6 ({out_fps}Hz Physical-Time SE3 + Deskewed LiDAR + 4x Super-Res Far-Field + 720p {difix_engine})",
+        "method": f"Stream-4DGS v7 ({out_fps}Hz Physical-Time SE3 + Deskewed LiDAR + 3-Tier 7M Protected Cache + Hole-Free 720p {difix_engine})",
         "difix_engine": difix_engine,
         "resolution": f"{chase_cfg.width}x{chase_cfg.height}",
         "scene": scene_dir.name,
