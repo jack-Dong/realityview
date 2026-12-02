@@ -150,7 +150,7 @@ def main() -> None:
     if not args.skip_prepare:
         import torch
         vram_gb = torch.cuda.get_device_properties(0).total_memory / 1e9 if torch.cuda.is_available() else 8.0
-        seg_bs = 24 if vram_gb >= 40.0 else (12 if vram_gb >= 20.0 else 4)
+        seg_bs = 16 if vram_gb >= 75.0 else (8 if vram_gb >= 35.0 else 4)
         download_nuscenes_mini(raw_dir)
         run_drivestudio_preprocess(
             drivestudio_root=ds_root,
