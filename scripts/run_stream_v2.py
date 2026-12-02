@@ -73,10 +73,10 @@ def build_v2_showcase_video(
     num_frames: int,
     num_10hz_frames: int = 80,
     upsample_factor: int = 3,
-    panel_w: int = 1024,
-    panel_h: int = 576,
+    panel_w: int = 1280,
+    panel_h: int = 720,
 ) -> Path:
-    """Create 2x2 1080p showcase at 30 FPS: 6V Input | Causal Stream-4DGS Raw | Metric Depth | Temporal Difix Reality View."""
+    """Create 2x2 HD showcase at exact 30 FPS: 6V Input | Carved 4DGS | Metric Depth | Difix-Ref Reality View."""
     out_dir.mkdir(parents=True, exist_ok=True)
     sid = scene_dir.name
     p_raw_rv = v2_dir / "realityview_chase_rgb"
@@ -85,11 +85,14 @@ def build_v2_showcase_video(
     upsample_factor = max(1, int(upsample_factor))
     out_fps = 10 * upsample_factor
 
+    tl_p = v2_dir / "timeline_meta.npz"
+    hi_to_10hz = np.load(tl_p)["hi_to_10hz_idx"] if tl_p.exists() else None
+
     frames: List[np.ndarray] = []
     cached_10hz_idx = -1
     cached_tl = None
-    for t in tqdm(range(num_frames), desc=f"Showcase-v2[{sid}]"):
-        idx_10hz = start_frame + min(num_10hz_frames - 1, t // upsample_factor)
+    for t in tqdm(range(num_frames), desc=f"Showcase-v6[{sid}]"):
+        idx_10hz = int(hi_to_10hz[t]) if hi_to_10hz is not None else (start_frame + min(num_10hz_frames - 1, t // upsample_factor))
         if idx_10hz != cached_10hz_idx:
             cached_tl = make_6v_mosaic(scene_dir, idx_10hz, panel_w, panel_h)
             if cached_tl.shape[1] != panel_w or cached_tl.shape[0] != panel_h:
@@ -194,7 +197,7 @@ def main() -> None:
             scene_dir=scene_dir,
             recon_dir=v2_dir,
             rgb_subdir="chase_rgb",
-            method_label=f"Stream-4DGS v5 ({m['output_fps']}fps Carved Map)",
+            method_label=f"Stream-4DGS v6 ({m['output_fps']}fps 720p 4x-SR)",
             start_frame=m["start_frame"],
             max_frames=m["num_frames"],
             upsample_factor=m["upsample_factor"],
@@ -204,7 +207,7 @@ def main() -> None:
             scene_dir=scene_dir,
             recon_dir=v2_dir,
             rgb_subdir="chase_difix_rgb",
-            method_label=f"Stream-4DGS v5 + Difix-Ref ({m['output_fps']}fps)",
+            method_label=f"Stream-4DGS v6 + Difix-Ref ({m['output_fps']}fps 720p)",
             start_frame=m["start_frame"],
             max_frames=m["num_frames"],
             upsample_factor=m["upsample_factor"],

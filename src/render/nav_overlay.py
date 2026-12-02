@@ -29,6 +29,7 @@ from tqdm import tqdm
 from src.render.chase_camera import (
     ChaseCameraConfig,
     generate_chase_camera_trajectory,
+    sample_uniform_fps_ego_trajectory,
     smooth_and_upsample_ego_poses,
 )
 from src.render.ego_car_3d import build_tesla_model3_mesh, rasterize_tesla_ego_car
@@ -581,28 +582,43 @@ def compose_reality_view(
     cam0_start_inv = np.linalg.inv(meta["cam0_start"])
     scene_name = str(meta["scene_name"])
 
-    # Smooth & upsample ego trajectory to C2-continuous (10 * upsample_factor) FPS
-    # Eliminates 12Hz->10Hz nearest-neighbor beat stutter and keeps 3D ego car locked smoothly to chase cam!
-    ego_hi, speeds_hi = smooth_and_upsample_ego_poses(
-        ego_to_wds_10hz,
-        upsample_factor=upsample_factor,
-    )
-    out_fps = 10 * max(upsample_factor, 1)
-    start_hi = start_frame * max(upsample_factor, 1)
-
     rgb_dir = recon_dir / rgb_subdir
     depth_dir = recon_dir / "chase_depth"
     dyn_depth_dir = recon_dir / "chase_dyn_depth"
     rgb_files = sorted(rgb_dir.glob("*.png"))
-    avail_after_start = int(ego_hi.shape[0]) - start_hi
-    total_frames = min(len(rgb_files), avail_after_start, max_frames)
+
+    timeline_p = recon_dir / "timeline_meta.npz"
+    if timeline_p.exists():
+        # Exact physical-time uniform 30.000 Hz SE(3) timeline (ZERO fore-aft surging!)
+        tl = np.load(timeline_p)
+        out_fps = int(round(float(tl["output_fps"])))
+        hi_to_10hz_idx = tl["hi_to_10hz_idx"]
+        ego_hi, speeds_hi, _, start_hi, clip_end_hi = sample_uniform_fps_ego_trajectory(
+            meta=meta,
+            start_frame=int(tl["actual_start"]),
+            end_frame=int(tl["end_frame"]),
+            output_fps=float(out_fps),
+        )
+        total_frames = min(len(rgb_files), clip_end_hi - start_hi, max_frames)
+        fps_scale = float(out_fps) / 10.0
+    else:
+        ego_hi, speeds_hi = smooth_and_upsample_ego_poses(
+            ego_to_wds_10hz,
+            upsample_factor=upsample_factor,
+        )
+        out_fps = 10 * max(upsample_factor, 1)
+        start_hi = start_frame * max(upsample_factor, 1)
+        avail_after_start = int(ego_hi.shape[0]) - start_hi
+        total_frames = min(len(rgb_files), avail_after_start, max_frames)
+        hi_to_10hz_idx = None
+        fps_scale = float(max(upsample_factor, 1))
     assert total_frames > 0, f"No rendered frames found in {rgb_dir}"
 
     ego_to_wds_clip = ego_hi[start_hi : start_hi + total_frames]
     _, wds_to_cam, K_chase = generate_chase_camera_trajectory(
         ego_to_wds_clip,
         chase_cfg,
-        fps_scale=float(max(upsample_factor, 1)),
+        fps_scale=fps_scale,
     )
 
     inst_info, frame_inst = None, None
@@ -623,7 +639,10 @@ def compose_reality_view(
     composed_frames: List[np.ndarray] = []
     for t in tqdm(range(total_frames), desc=f"Overlay[{method_label}]"):
         global_hi = start_hi + t
-        global_10hz = min(T_10hz - 1, int(round(global_hi / max(upsample_factor, 1))))
+        if hi_to_10hz_idx is not None:
+            global_10hz = int(hi_to_10hz_idx[t])
+        else:
+            global_10hz = min(T_10hz - 1, int(round(global_hi / max(upsample_factor, 1))))
         rgb = imageio.imread(rgb_dir / f"{t:03d}.png")[:, :, :3].copy()
         depth_p = depth_dir / f"{t:03d}.npy"
         if depth_p.exists():
@@ -641,7 +660,7 @@ def compose_reality_view(
                 dyn_depth = cv2.resize(dyn_depth, (chase_cfg.width, chase_cfg.height), interpolation=cv2.INTER_NEAREST)
 
         # 1) Lead vehicle distance detection along the curved upcoming path
-        future_end = min(ego_hi.shape[0], global_hi + int(120 * max(upsample_factor, 1)))
+        future_end = min(ego_hi.shape[0], global_hi + int(120 * fps_scale))
         lead_dist = find_lead_vehicle_distance(
             ego_to_wds=ego_to_wds_clip[t],
             instances_info=inst_info,
@@ -660,7 +679,7 @@ def compose_reality_view(
             wds_to_cam=wds_to_cam[t],
             K=K_chase,
             dyn_depth=dyn_depth,
-            fps_scale=float(max(upsample_factor, 1)),
+            fps_scale=fps_scale,
             lead_dist_m=lead_dist,
         )
 
@@ -678,7 +697,7 @@ def compose_reality_view(
         maneuver, nav_dist, _ = infer_navigation_maneuver(
             ego_hi,
             global_hi,
-            horizon_frames=int(85 * max(upsample_factor, 1)),
+            horizon_frames=int(85 * fps_scale),
         )
         draw_tesla_hud(
             canvas=rgb,

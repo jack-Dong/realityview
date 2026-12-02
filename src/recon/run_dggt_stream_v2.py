@@ -45,6 +45,7 @@ from src.recon.run_dggt import (
 from src.render.chase_camera import (
     ChaseCameraConfig,
     generate_chase_camera_trajectory,
+    sample_uniform_fps_ego_trajectory,
     smooth_and_upsample_ego_poses,
     umeyama_sim3,
 )
@@ -96,25 +97,29 @@ def estimate_metric_depth_scale_from_lidar(
     cam0_start_inv: np.ndarray,
     Ks_np: np.ndarray,
     depth_raw_frame: np.ndarray,
+    ego_to_wds_frame: Optional[np.ndarray] = None,
 ) -> Optional[float]:
-    """Compute exact single scalar metric scale `s` aligning DGGT raw depth to sparse LiDAR returns."""
-    lidar_p = scene_dir / "lidar" / f"{frame_idx:03d}.bin"
-    lpose_p = scene_dir / "lidar_pose" / f"{frame_idx:03d}.txt"
-    if not lidar_p.exists() or not lpose_p.exists():
-        return None
-
-    # DriveStudio saves NuScenes lidar as float32 Nx4 (x, y, z, intensity) or Nx5; detect cleanly
-    raw_bin = np.fromfile(str(lidar_p), dtype=np.float32)
-    if raw_bin.size % 4 == 0:
-        pts_l = raw_bin.reshape(-1, 4)[:, :3]
-    elif raw_bin.size % 5 == 0:
-        pts_l = raw_bin.reshape(-1, 5)[:, :3]
+    """Compute exact metric scale `s` aligning DGGT raw depth to motion-compensated LiDAR returns."""
+    lidar_comp_p = scene_dir / "lidar_comp" / f"{frame_idx:03d}.bin"
+    if lidar_comp_p.exists() and ego_to_wds_frame is not None:
+        # Use exact azimuth-deskewed, camera-master motion-compensated point cloud in ego(t_master) frame!
+        pts_ego = np.fromfile(str(lidar_comp_p), dtype=np.float32).reshape(-1, 3)
+        pts_w = (ego_to_wds_frame[:3, :3] @ pts_ego.T).T + ego_to_wds_frame[:3, 3]
     else:
-        return None
-
-    l2g = np.loadtxt(lpose_p)
-    l2w = cam0_start_inv @ l2g
-    pts_w = (l2w[:3, :3] @ pts_l.T).T + l2w[:3, 3]
+        lidar_p = scene_dir / "lidar" / f"{frame_idx:03d}.bin"
+        lpose_p = scene_dir / "lidar_pose" / f"{frame_idx:03d}.txt"
+        if not lidar_p.exists() or not lpose_p.exists():
+            return None
+        raw_bin = np.fromfile(str(lidar_p), dtype=np.float32)
+        if raw_bin.size % 4 == 0:
+            pts_l = raw_bin.reshape(-1, 4)[:, :3]
+        elif raw_bin.size % 5 == 0:
+            pts_l = raw_bin.reshape(-1, 5)[:, :3]
+        else:
+            return None
+        l2g = np.loadtxt(lpose_p)
+        l2w = cam0_start_inv @ l2g
+        pts_w = (l2w[:3, :3] @ pts_l.T).T + l2w[:3, 3]
 
     H, W = depth_raw_frame.shape[1], depth_raw_frame.shape[2]
     ratios = []
@@ -122,7 +127,7 @@ def estimate_metric_depth_scale_from_lidar(
         w2c = np.linalg.inv(cam_to_wds_frame[cam_id])
         pts_c = (w2c[:3, :3] @ pts_w.T).T + w2c[:3, 3]
         z = pts_c[:, 2]
-        valid = (z > 2.5) & (z < 55.0)
+        valid = (z > 2.5) & (z < 65.0)
         if valid.sum() < 30:
             continue
         pts_c = pts_c[valid]
@@ -217,7 +222,7 @@ class CarvingCausalGaussianCache:
             H, W = d_m.shape
             pts_c = pts @ w2c[:3, :3].T + w2c[:3, 3].view(1, 3)
             z = pts_c[:, 2]
-            in_z = keep & (z > 1.8) & (z < 68.0)
+            in_z = keep & (z > 1.5) & (z < 185.0)
             if not in_z.any():
                 continue
             z_safe = z.clamp(min=1e-3)
@@ -409,6 +414,10 @@ def run_dggt_stream_v2_scene(
     ego_to_wds_all = meta["ego_to_wds"]
     cam_to_wds_all = meta["cam_to_wds"]
     cam0_start_inv = np.linalg.inv(meta["cam0_start"])
+    t_master_sec = np.asarray(
+        meta["t_master_sec"] if "t_master_sec" in meta else meta["timestamps_sec"],
+        dtype=np.float64,
+    )
     total_avail = int(ego_to_wds_all.shape[0])
 
     actual_start = min(start_frame, max(0, total_avail - num_render_frames))
@@ -417,16 +426,46 @@ def run_dggt_stream_v2_scene(
     actual_render_frames = end_frame - actual_start
     total_stream_frames = end_frame - warmup_start
 
-    # C2-smooth upsampled 30 FPS ego & chase camera trajectory (eliminates 12Hz->10Hz stutter!)
-    ego_hi, _ = smooth_and_upsample_ego_poses(ego_to_wds_all, upsample_factor=upsample_factor)
-    start_hi = actual_start * upsample_factor
-    num_hi_frames = (actual_render_frames - 1) * upsample_factor + 1
+    # True physical-time strictly uniform 30.000 Hz SE(3) ego & chase trajectory (ZERO fore-aft surging!)
+    ego_full_hi, _, t_full_hi, clip_start_idx, clip_end_idx = sample_uniform_fps_ego_trajectory(
+        meta=meta,
+        start_frame=actual_start,
+        end_frame=end_frame,
+        output_fps=float(out_fps),
+    )
+    num_hi_frames = clip_end_idx - clip_start_idx
+    t_clip_hi = t_full_hi[clip_start_idx:clip_end_idx]
     chase_c2w, chase_w2c, K_chase = generate_chase_camera_trajectory(
-        ego_hi[start_hi : start_hi + num_hi_frames],
+        ego_full_hi[clip_start_idx:clip_end_idx],
         chase_cfg,
-        fps_scale=float(upsample_factor),
+        fps_scale=float(out_fps) / 10.0,
     )
     K_chase_t = torch.from_numpy(K_chase).float().to(device).unsqueeze(0)
+
+    # Map every uniform physical-time 30 FPS frame to its exact causal neural frame + physical dt fraction
+    hi_to_10hz_idx = np.zeros(num_hi_frames, dtype=np.int32)
+    frame_to_hi_tasks: Dict[int, List[Tuple[int, float]]] = {}
+    for hi_i, t_k in enumerate(t_clip_hi):
+        f_idx = int(np.searchsorted(t_master_sec, t_k, side="right")) - 1
+        f_idx = max(actual_start, min(end_frame - 1, f_idx))
+        hi_to_10hz_idx[hi_i] = f_idx
+        if f_idx + 1 < total_avail:
+            dt_span = max(float(t_master_sec[f_idx + 1] - t_master_sec[f_idx]), 0.02)
+            frac = float(np.clip((t_k - t_master_sec[f_idx]) / dt_span, 0.0, 1.0))
+        else:
+            frac = 0.0
+        frame_to_hi_tasks.setdefault(f_idx, []).append((hi_i, frac))
+
+    np.savez(
+        output_dir / "timeline_meta.npz",
+        clip_start_idx=clip_start_idx,
+        clip_end_idx=clip_end_idx,
+        output_fps=float(out_fps),
+        t_clip_hi=t_clip_hi,
+        hi_to_10hz_idx=hi_to_10hz_idx,
+        actual_start=actual_start,
+        end_frame=end_frame,
+    )
 
     inst_info, frame_inst = None, None
     inst_p = scene_dir / "instances" / "instances_info.json"
@@ -438,7 +477,7 @@ def run_dggt_stream_v2_scene(
             frame_inst = json.load(f)
 
     logger.info(
-        "Loading DGGT v2 (dense causal, %d FPS) on %s (VRAM=%.1f GB, window=%d, stride=%d, warmup=%d..%d, render=%d..%d -> %d frames)...",
+        "Loading DGGT v6 (720p HD, 4x super-res far-field, exact %d Hz physical time) on %s (VRAM=%.1f GB, window=%d, stride=%d, warmup=%d..%d, render=%d..%d -> %d uniform frames)...",
         out_fps,
         torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU",
         vram_gb,
@@ -467,14 +506,26 @@ def run_dggt_stream_v2_scene(
     cam_ids = list(range(input_views))  # [0=FRONT, 1=FL, 2=FR]
     sample_img = load_resized_images([scene_dir / "images" / f"{warmup_start:03d}_0.jpg"])
     H_in, W_in = sample_img.shape[-2:]
+    # 2x per axis (4x denser!) super-resolved unprojection grid for razor-sharp far-field 3DGS
+    H_hi, W_hi = H_in * 2, W_in * 2
     Ks_gt_np = load_scaled_nuscenes_intrinsics(scene_dir, cam_ids, target_w=W_in, target_h=H_in)
     Ks_gt_t = torch.from_numpy(Ks_gt_np).to(device)
+    Ks_hi_np = load_scaled_nuscenes_intrinsics(scene_dir, cam_ids, target_w=W_hi, target_h=H_hi)
+    Ks_hi_t = torch.from_numpy(Ks_hi_np).to(device)
+
+    # Precompute checkerboard mask at (H_hi, W_hi) for lean near-field density while keeping 100% far-field density
+    rr_hi, cc_hi = torch.meshgrid(
+        torch.arange(H_hi, device=device),
+        torch.arange(W_hi, device=device),
+        indexing="ij",
+    )
+    checker_hi = ((rr_hi + cc_hi) % 2) == 0
 
     win_starts = list(range(warmup_start, end_frame, window_stride))
     if win_starts[-1] + window_size < end_frame:
         win_starts.append(max(warmup_start, end_frame - window_size))
 
-    cache = CarvingCausalGaussianCache(max_points=2_500_000, max_age=max(55, history_frames))
+    cache = CarvingCausalGaussianCache(max_points=3_600_000, max_age=max(55, history_frames))
 
     processed_frames: set[int] = set()
     chase_rgb_frames: List[Optional[np.ndarray]] = [None] * num_hi_frames
@@ -527,7 +578,7 @@ def run_dggt_stream_v2_scene(
             scale_sim3, _, _ = umeyama_sim3(pred_centers_np, gt_centers_np)
             scale_sim3 = float(np.clip(scale_sim3, 0.5, 200.0))
 
-            # Per-(frame, camera) exact metric scale calibration via sparse LiDAR (sub-25cm accuracy!)
+            # Per-(frame, camera) exact metric scale calibration via azimuth-deskewed motion-compensated LiDAR!
             depth_raw_np = depth_raw.cpu().numpy()
             win_lidar_scales = []
             per_sc_scales: Dict[Tuple[int, int], float] = {}
@@ -542,6 +593,7 @@ def run_dggt_stream_v2_scene(
                         cam0_start_inv=cam0_start_inv,
                         Ks_np=Ks_gt_np[v_idx : v_idx + 1],
                         depth_raw_frame=depth_raw_np[s_idx_c : s_idx_c + 1],
+                        ego_to_wds_frame=ego_to_wds_all[f],
                     )
                     if s_c is not None and 0.5 < s_c < 200.0:
                         per_sc_scales[(local_t, v_idx)] = s_c
@@ -565,68 +617,107 @@ def run_dggt_stream_v2_scene(
                 frame_carve_obs = []
                 ego_pos_t = torch.from_numpy(ego_to_wds_all[global_t, :3, 3]).float().to(device)
 
+                # Load crisp 1036x588 real RGB + high-res sky/dynamic masks for 4x sharper far-field 3DGS!
+                hi_img_paths = [scene_dir / "images" / f"{global_t:03d}_{c}.jpg" for c in cam_ids]
+                hi_sky_paths = [scene_dir / "sky_masks" / f"{global_t:03d}_{c}.png" for c in cam_ids]
+                hi_dyn_paths = [scene_dir / "fine_dynamic_masks" / "all" / f"{global_t:03d}_{c}.png" for c in cam_ids]
+                hi_sky_all = load_resized_masks(hi_sky_paths, H_hi, W_hi).to(device)        # [V, H_hi, W_hi]
+                hi_dyn_all = (load_resized_masks(hi_dyn_paths, H_hi, W_hi).to(device) > 0.5)
+
+                import cv2 as _cv2
+
                 for v_idx, cam_id in enumerate(cam_ids):
                     s_idx = local_t * input_views + v_idx
                     c2w_gt = torch.from_numpy(cam_to_wds_all[global_t, cam_id]).float().to(device)
                     w2c_gt = torch.linalg.inv(c2w_gt)
-                    K_gt = Ks_gt_t[v_idx]
+                    K_hi = Ks_hi_t[v_idx]
+                    fx_hi = float(K_hi[0, 0].item())
 
-                    # Use exact per-(frame, cam) LiDAR scale clamped cleanly around window median
+                    # Exact per-(frame, cam) motion-compensated LiDAR scale
                     s_cam = per_sc_scales.get((local_t, v_idx), scale_win)
                     s_cam = float(np.clip(s_cam, 0.72 * scale_win, 1.35 * scale_win))
-                    d_m = (depth_raw[s_idx] * s_cam).clamp(0.4, 120.0)
+                    d_lo = (depth_raw[s_idx] * s_cam).clamp(0.4, 210.0)
 
-                    # Exact calibrated metric 3D unprojection in W_ds (ZERO pose/pitch/roll jitter!)
-                    pts_wds = unproject_metric_depth_to_wds(d_m, K_gt, c2w_gt)
+                    # Upsample depth, dynamic logits, and Gaussian map cleanly to 1036x588 (4x pixel density!)
+                    d_hi = F.interpolate(
+                        d_lo.unsqueeze(0).unsqueeze(0), size=(H_hi, W_hi), mode="bilinear", align_corners=False
+                    )[0, 0]
+                    dy_hi = F.interpolate(
+                        dy_map[0, s_idx].unsqueeze(0).unsqueeze(0), size=(H_hi, W_hi), mode="bilinear", align_corners=False
+                    )[0, 0]
+                    gs_hi = F.interpolate(
+                        gs_map[0, s_idx].permute(2, 0, 1).unsqueeze(0),
+                        size=(H_hi, W_hi),
+                        mode="bilinear",
+                        align_corners=False,
+                    )[0].permute(1, 2, 0)  # [H_hi, W_hi, 11]
+
+                    # Real 1600x900 photographic RGB resized crisply to 1036x588
+                    raw_bgr = _cv2.imread(str(hi_img_paths[v_idx]))
+                    raw_rgb_hi = _cv2.cvtColor(_cv2.resize(raw_bgr, (W_hi, H_hi), interpolation=_cv2.INTER_AREA), _cv2.COLOR_BGR2RGB)
+                    real_rgb_hi_t = torch.from_numpy(raw_rgb_hi).float().to(device) / 255.0
+
+                    # Exact calibrated metric 3D unprojection in W_ds at 1036x588!
+                    pts_wds = unproject_metric_depth_to_wds(d_hi, K_hi, c2w_gt)
 
                     # Rotate Gaussian ellipsoids from DGGT window frame -> metric W_ds
                     R_d2w = c2w_gt[:3, :3] @ ext_3x4[s_idx, :3, :3]
                     q_d2w = matrix_to_quaternion(R_d2w.unsqueeze(0))[0]
 
-                    # Morphological sky dilation (7x7) kills bright sky-fringe floating blobs!
-                    sky_raw_f = (sky_mask[0, s_idx] >= 0.5).float().unsqueeze(0).unsqueeze(0)
-                    sky_dil = F.max_pool2d(sky_raw_f, kernel_size=7, stride=1, padding=3)[0, 0] > 0.5
+                    # Gentle 5x5 sky dilation at 1036x588 (only ~7.5px of 1600x900!) preserves distant skyline & trees!
+                    sky_raw_f = (hi_sky_all[v_idx] >= 0.5).float().unsqueeze(0).unsqueeze(0)
+                    sky_dil = F.max_pool2d(sky_raw_f, kernel_size=5, stride=1, padding=2)[0, 0] > 0.5
 
-                    # Morphological dynamic dilation (5x5) prevents car-roof snow from leaking into static map!
-                    dyn_raw_f = seg_dyn_mask[0, s_idx].float().unsqueeze(0).unsqueeze(0)
-                    dyn_dil = F.max_pool2d(dyn_raw_f, kernel_size=5, stride=1, padding=2)[0, 0] > 0.5
+                    # 7x7 dynamic dilation at 1036x588 prevents car-roof snow from leaking into static map
+                    dyn_raw_f = hi_dyn_all[v_idx].float().unsqueeze(0).unsqueeze(0)
+                    dyn_dil = F.max_pool2d(dyn_raw_f, kernel_size=7, stride=1, padding=3)[0, 0] > 0.5
 
                     # Local 3x3 depth range flying-point filter (removes stretched edge streaks!)
-                    d_4d = d_m.unsqueeze(0).unsqueeze(0)
+                    d_4d = d_hi.unsqueeze(0).unsqueeze(0)
                     d_local_max = F.max_pool2d(d_4d, kernel_size=3, stride=1, padding=1)[0, 0]
                     d_local_min = -F.max_pool2d(-d_4d, kernel_size=3, stride=1, padding=1)[0, 0]
-                    edge_mask = (d_local_max - d_local_min) > (0.14 * d_m + 0.55)
+                    edge_mask = (d_local_max - d_local_min) > (0.12 * d_hi + 0.45)
 
-                    valid_px = (~sky_dil) & (d_m > 0.9) & (d_m < 68.0) & (~edge_mask)
+                    # Extend horizon to 185m so distant skyscrapers, trucks, and trees are reconstructed crisply in 3D!
+                    valid_px = (~sky_dil) & (d_hi > 0.9) & (d_hi < 185.0) & (~edge_mask)
 
-                    # DGGT dy_map is RAW LOGITS (static: dy_map < 0.5 per official inference.py)
-                    is_dyn_strict = (dy_map[0, s_idx] >= 0.5) | seg_dyn_mask[0, s_idx]
-                    is_dyn_static_excl = (dy_map[0, s_idx] >= 0.35) | dyn_dil
-                    st_mask = valid_px & (~is_dyn_static_excl)
-                    dy_mask = valid_px & is_dyn_strict
+                    is_dyn_strict = (dy_hi >= 0.5) | hi_dyn_all[v_idx]
+                    is_dyn_static_excl = (dy_hi >= 0.35) | dyn_dil
+                    st_mask_full = valid_px & (~is_dyn_static_excl)
+                    # Adaptive density: 100% 1036x588 resolution for mid/far field (>12m), 1/2 checkerboard for near (<=12m)
+                    st_mask = st_mask_full & ((d_hi > 12.0) | checker_hi)
+                    dy_mask = valid_px & is_dyn_strict & ((d_hi > 12.0) | checker_hi)
 
-                    frame_carve_obs.append((w2c_gt, K_gt, d_m, st_mask, sky_dil))
+                    frame_carve_obs.append((w2c_gt, K_hi, d_hi, st_mask_full, sky_dil))
+
+                    # Pixel-footprint-matched scale cap keeps distant buildings/signs razor-sharp (never blurry blobs!)
+                    px_fp = (d_hi / max(fx_hi, 1.0)).clamp(min=0.010, max=0.40)
 
                     if st_mask.any():
                         st_pts = pts_wds[st_mask]
-                        st_rgb, st_opa, st_scl, st_rot = get_split_gs(gs_map[0, s_idx], st_mask)
-                        st_opa = (st_opa * (1.0 - dy_map[0, s_idx][st_mask].sigmoid())).clamp(0.06, 0.99)
-                        st_scl = (st_scl * s_cam).clamp(0.012, 0.26)
+                        gs_rgb, st_opa, st_scl, st_rot = get_split_gs(gs_hi, st_mask)
+                        # Blend 85% crisp 1600x900 real photographic RGB + 15% DGGT neural RGB!
+                        st_rgb = (0.85 * real_rgb_hi_t[st_mask] + 0.15 * gs_rgb).clamp(0.0, 1.0)
+                        st_opa = (st_opa * (1.0 - dy_hi[st_mask].sigmoid())).clamp(0.08, 0.99)
+                        max_scl = (1.35 * px_fp[st_mask]).unsqueeze(-1)
+                        st_scl = torch.minimum(st_scl * s_cam, max_scl).clamp(0.010, 0.38)
                         st_rot = quat_mul_wxyz(q_d2w.unsqueeze(0).expand_as(st_rot), st_rot)
                         st_rot = torch.nn.functional.normalize(st_rot, dim=-1)
                         frame_static_parts.append((st_pts, st_rgb, st_opa, st_scl, st_rot))
 
                     if dy_mask.any():
                         dy_pts = pts_wds[dy_mask]
-                        dy_rgb, dy_opa, dy_scl, dy_rot = get_split_gs(gs_map[0, s_idx], dy_mask)
-                        dy_opa = dy_opa.clamp(0.18, 0.99)
-                        dy_scl = (dy_scl * s_cam).clamp(0.012, 0.24)
+                        gs_drgb, dy_opa, dy_scl, dy_rot = get_split_gs(gs_hi, dy_mask)
+                        dy_rgb = (0.85 * real_rgb_hi_t[dy_mask] + 0.15 * gs_drgb).clamp(0.0, 1.0)
+                        dy_opa = dy_opa.clamp(0.20, 0.99)
+                        max_dscl = (1.25 * px_fp[dy_mask]).unsqueeze(-1)
+                        dy_scl = torch.minimum(dy_scl * s_cam, max_dscl).clamp(0.010, 0.30)
                         dy_rot = quat_mul_wxyz(q_d2w.unsqueeze(0).expand_as(dy_rot), dy_rot)
                         dy_rot = torch.nn.functional.normalize(dy_rot, dim=-1)
                         frame_dyn_parts.append((dy_pts, dy_rgb, dy_opa, dy_scl, dy_rot))
 
-                # 3ms GPU Free-Space Carving + Clean Surface Overwrite BEFORE inserting fresh frame!
-                cache.carve_with_observations(frame_carve_obs, curr_t=global_t, ego_pos_wds=ego_pos_t, radius_m=95.0)
+                # GPU Free-Space Carving + Soft Surface Overwrite BEFORE inserting fresh frame!
+                cache.carve_with_observations(frame_carve_obs, curr_t=global_t, ego_pos_wds=ego_pos_t, radius_m=200.0)
                 if frame_static_parts:
                     st_cat = [torch.cat([p[i] for p in frame_static_parts], dim=0) for i in range(5)]
                     cache.push_static_frame(*st_cat, curr_t=global_t)
@@ -634,8 +725,7 @@ def run_dggt_stream_v2_scene(
                 if global_t < actual_start or global_t >= end_frame:
                     continue
 
-                render_idx = global_t - actual_start
-                static_map = list(cache.get_static_map(ego_pos_t, radius_m=95.0))
+                static_map = list(cache.get_static_map(ego_pos_t, radius_m=200.0))
                 dyn_cat = (
                     [torch.cat([p[i] for p in frame_dyn_parts], dim=0) for i in range(5)]
                     if frame_dyn_parts
@@ -646,7 +736,7 @@ def run_dggt_stream_v2_scene(
                 else:
                     world_pts, rgbs, opas, scls, rots = static_map
 
-                # Front-camera reconstruction PSNR/SSIM (at 10Hz input keyframes)
+                # Front-camera reconstruction PSNR/SSIM (at input keyframes)
                 c2w_f0 = torch.from_numpy(cam_to_wds_all[global_t, 0]).float().to(device)
                 w2c_f0 = torch.linalg.inv(c2w_f0).unsqueeze(0)
                 f_ren, f_alp, _ = rasterization(
@@ -662,29 +752,24 @@ def run_dggt_stream_v2_scene(
                 front_psnrs.append(float(peak_signal_noise_ratio(gt_np, f_comp, data_range=1.0)))
                 front_ssims.append(float(structural_similarity(gt_np, f_comp, channel_axis=2, data_range=1.0)))
 
-                # Load crisp full-res real FRONT camera image once per 10Hz frame for NVIDIA Difix-Ref!
+                # Load crisp full-res real 1600x900 FRONT camera image for 720p NVIDIA Difix-Ref!
                 ref_front_u8 = imageio.imread(scene_dir / "images" / f"{global_t:03d}_0.jpg")[:, :, :3]
 
-                # Smooth atmospheric horizon background sampled from real FRONT sky (no hard grey band!)
+                # Smooth atmospheric horizon background sampled from real FRONT sky
                 H_c, W_c = chase_cfg.height, chase_cfg.width
                 y_grad = torch.linspace(0.0, 1.0, H_c, device=device).view(H_c, 1, 1)
                 top_real_sky = torch.from_numpy(ref_front_u8[: int(ref_front_u8.shape[0] * 0.18)].mean(axis=(0, 1)) / 255.0).float().to(device).view(1, 1, 3)
                 top_sky = (0.55 * top_real_sky + 0.45 * torch.tensor([0.58, 0.72, 0.86], device=device).view(1, 1, 3)).clamp(0.35, 0.95)
                 horizon = (0.65 * top_sky + 0.35 * torch.tensor([0.84, 0.88, 0.91], device=device).view(1, 1, 3)).clamp(0.55, 0.96)
                 asphalt = torch.tensor([0.33, 0.35, 0.37], device=device).view(1, 1, 3)
-                # Smooth sigmoid transition across horizon band (y=0.38..0.58)
                 sky_blend = torch.clamp(y_grad / 0.42, 0.0, 1.0)
                 sky_grad = top_sky * (1.0 - sky_blend) + horizon * sky_blend
                 ground_w = torch.sigmoid((y_grad - 0.48) * 18.0)
                 bg_fill = (sky_grad * (1.0 - ground_w) + asphalt * ground_w).expand(H_c, W_c, 3)
 
-                n_sub = 1 if render_idx == actual_render_frames - 1 else upsample_factor
-                for sub in range(n_sub):
-                    hi_idx = render_idx * upsample_factor + sub
-                    if hi_idx >= num_hi_frames:
-                        break
-                    if sub > 0 and dyn_cat is not None:
-                        frac = float(sub) / float(upsample_factor)
+                # Render ALL strictly uniform physical-time 30.000 Hz frames belonging to this neural frame!
+                for hi_idx, frac in frame_to_hi_tasks.get(global_t, []):
+                    if frac > 1e-4 and dyn_cat is not None:
                         dy_pts_adv = advect_dynamic_gaussians(
                             dyn_cat[0], inst_info, frame_inst, cam0_start_inv, global_t, frac
                         )
@@ -712,7 +797,6 @@ def run_dggt_stream_v2_scene(
                     alpha_np = c_a[..., 0].cpu().numpy()
                     depth_np = np.where(alpha_np > 0.25, depth_np, 200.0).astype(np.float32)
 
-                    # Dual-buffer dynamic-vehicle-only depth map (<1ms!) for sub-pixel trajectory occlusion behind cars
                     if sub_dyn is not None and sub_dyn[0].shape[0] > 0:
                         d_ren, d_alp, _ = rasterization(
                             means=sub_dyn[0], quats=sub_dyn[4], scales=sub_dyn[3],
@@ -750,8 +834,8 @@ def run_dggt_stream_v2_scene(
 
     difix_time_sec = 0.0
     refined_list: List[np.ndarray] = []
-    pre_warm = 0.38 if upsample_factor >= 3 else 0.24
-    post_ema = 0.54 if upsample_factor >= 3 else 0.36
+    pre_warm = 0.24
+    post_ema = 0.34
     difix_engine = "none"
     if use_difix_ref and difix3d_root is not None and (difix3d_root / "src" / "pipeline_difix.py").exists():
         t_df0 = time.time()
@@ -764,11 +848,12 @@ def run_dggt_stream_v2_scene(
             chase_w2c=chase_w2c,
             K_chase=K_chase,
             difix3d_root=difix3d_root,
-            ref_refresh_stride=max(1, upsample_factor),
+            ref_refresh_stride=1,
             device=device,
             pre_warm_alpha=pre_warm,
             post_ema_alpha=post_ema,
-            color_sigma=0.11,
+            color_sigma=0.095,
+            far_sharpen_strength=0.42,
         )
         difix_time_sec = time.time() - t_df0
     elif difix_ckpt is not None and difix_ckpt.exists():
@@ -811,7 +896,7 @@ def run_dggt_stream_v2_scene(
     warp_err_difix = compute_warp_error(refined_list) if refined_list else -1.0
 
     metrics = {
-        "method": f"Stream-4DGS v5 ({out_fps} FPS Carved Causal DGGT + Per-Cam LiDAR + Keyframe-Anchored {difix_engine})",
+        "method": f"Stream-4DGS v6 ({out_fps}Hz Physical-Time SE3 + Deskewed LiDAR + 4x Super-Res Far-Field + 720p {difix_engine})",
         "difix_engine": difix_engine,
         "resolution": f"{chase_cfg.width}x{chase_cfg.height}",
         "scene": scene_dir.name,

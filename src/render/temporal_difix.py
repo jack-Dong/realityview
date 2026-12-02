@@ -91,9 +91,10 @@ def warp_prev_frame_3d(
         prev_rgb.astype(np.float32),
         map_x,
         map_y,
-        interpolation=cv2.INTER_LINEAR,
+        interpolation=cv2.INTER_CUBIC,
         borderMode=cv2.BORDER_REPLICATE,
     )
+    warped_rgb = np.clip(warped_rgb, 0.0, 1.0)
     warped_prev_depth = cv2.remap(
         prev_depth.astype(np.float32),
         map_x,
@@ -220,20 +221,19 @@ def run_temporal_difix_ref(
     K_chase: np.ndarray,
     difix3d_root: Path,
     model_id: str = "nvidia/difix_ref",
-    ref_refresh_stride: int = 3,
-    pre_warm_alpha: float = 0.38,
-    post_ema_alpha: float = 0.54,
-    color_sigma: float = 0.11,
+    ref_refresh_stride: int = 1,
+    pre_warm_alpha: float = 0.24,
+    post_ema_alpha: float = 0.34,
+    color_sigma: float = 0.095,
+    far_sharpen_strength: float = 0.42,
     device: str = "cuda",
 ) -> List[np.ndarray]:
-    """Keyframe-anchored reference-conditioned 1-step NVIDIA Difix3D+ (`nvidia/difix_ref`).
+    """High-definition 720p reference-conditioned NVIDIA Difix3D+ (`nvidia/difix_ref`) with zero-blur bicubic 3D warp.
 
-    - On 10Hz keyframes (`t % ref_refresh_stride == 0`): conditions MV-UNet on the REAL
-      vehicle FRONT camera photo (`ref_front_frames[t]`) to ground real-world lighting,
-      asphalt texture, cars, and signage with ZERO long-term drift.
-    - On 30 FPS intermediate sub-frames (`sub = 1, 2`): conditions MV-UNet on the
-      previous clean chase-camera frame (`prev_out`) so fine textures lock seamlessly
-      at 30 FPS without 10Hz reference jumps!
+    Always conditions MV-UNet on the crisp real 1600x900 FRONT camera photo so distant
+    buildings, traffic, and road markings stay razor-sharp without recursive blur accumulation,
+    while bicubic 3D depth+rotational-sky reprojection warm-start & disocclusion-gated EMA
+    maintain rock-solid 30 FPS temporal stability.
     """
     from src.compat.torch_shims import install_difix_ref_shims
 
@@ -286,16 +286,11 @@ def run_temporal_difix_ref(
                 cons_w3 = None
                 difix_in_f32 = raw_f32
 
-            # 2) Keyframe-anchored 1-step NVIDIA Difix-Ref:
-            #    - Keyframes (sub=0, 10Hz): real FRONT camera grounds true textures/lighting
-            #    - Sub-frames (sub=1,2, 30fps): prev clean chase frame locks silky temporal continuity!
+            # 2) Sharp 1-step NVIDIA Difix-Ref always grounded on crisp real FRONT camera photo
             new_h = ((orig_h + 7) // 8) * 8
             new_w = ((orig_w + 7) // 8) * 8
             pil_in = Image.fromarray((difix_in_f32 * 255.0).astype(np.uint8))
-            if t == 0 or (t % max(1, ref_refresh_stride) == 0) or prev_out_f32 is None:
-                pil_ref = Image.fromarray(ref_front_frames[t])
-            else:
-                pil_ref = Image.fromarray((prev_out_f32 * 255.0).astype(np.uint8))
+            pil_ref = Image.fromarray(ref_front_frames[t])
             if pil_in.size != (new_w, new_h):
                 pil_in = pil_in.resize((new_w, new_h), Image.Resampling.LANCZOS)
             if pil_ref.size != (new_w, new_h):
@@ -317,7 +312,7 @@ def run_temporal_difix_ref(
                 pil_out = pil_out.resize((orig_w, orig_h), Image.Resampling.LANCZOS)
             difix_out_f32 = np.asarray(pil_out, dtype=np.float32) / 255.0
 
-            # 3) Post-Difix disocclusion-aware temporal EMA on strictly consistent static pixels
+            # 3) Post-Difix disocclusion-aware bicubic temporal EMA (moderate weight prevents blur!)
             if warped_out is not None and cons_w3 is not None:
                 post_diff = np.abs(difix_out_f32 - warped_out).mean(axis=-1, keepdims=True)
                 post_gate = np.exp(-((post_diff / (color_sigma * 1.45)) ** 2))
@@ -325,6 +320,14 @@ def run_temporal_difix_ref(
                 final_f32 = np.clip(difix_out_f32 * (1.0 - ema_w) + warped_out * ema_w, 0.0, 1.0)
             else:
                 final_f32 = difix_out_f32
+
+            # 4) Depth-aware far-field micro-detail restoration (crisp buildings/cars/trees at z > 18m!)
+            if far_sharpen_strength > 0.0:
+                far_w = np.clip((curr_depth.astype(np.float32) - 16.0) / 36.0, 0.0, 1.0)
+                far_w = np.where(curr_depth < 180.0, far_w, 0.25)[..., None]
+                blur_f32 = cv2.GaussianBlur(final_f32, (0, 0), sigmaX=1.15)
+                detail = final_f32 - blur_f32
+                final_f32 = np.clip(final_f32 + (far_sharpen_strength * far_w) * detail, 0.0, 1.0)
 
             final_u8 = (final_f32 * 255.0).astype(np.uint8)
             refined_frames.append(final_u8)

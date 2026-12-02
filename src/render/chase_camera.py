@@ -27,9 +27,9 @@ class ChaseCameraConfig:
     look_ahead_m: float = 14.5
     look_height_m: float = 0.75
     fov_deg: float = 68.0
-    width: int = 1024
-    height: int = 576
-    smooth_sigma: float = 2.0
+    width: int = 1280
+    height: int = 720
+    smooth_sigma: float = 1.6
 
 
 def build_intrinsics(width: int, height: int, fov_deg: float = 68.0) -> np.ndarray:
@@ -127,6 +127,93 @@ def smooth_and_upsample_ego_poses(
     vel_hi = np.gradient(pos_hi, dt_sec, axis=0)
     speeds_hi = np.linalg.norm(vel_hi, axis=1)
     return ego_hi, speeds_hi
+
+
+def sample_uniform_fps_ego_trajectory(
+    meta: np.lib.npyio.NpzFile,
+    start_frame: int,
+    end_frame: int,
+    output_fps: float = 30.0,
+    gentle_sigma_sec: float = 0.04,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, int, int]:
+    """Sample strictly uniform physical-time 30.000 Hz SE(3) ego trajectory from high-rate raw ego poses.
+
+    Completely eliminates the 12Hz->10Hz fore-aft surging ('前后耸动') by interpolating
+    in TRUE PHYSICAL TIME (seconds) from ~80-100 Hz nuScenes ego_pose sweeps rather than
+    assuming uniform integer frame spacing.
+
+    Returns:
+        ego_full_hi:    [N_full, 4, 4] strictly uniform output_fps SE(3) ego poses over full scene
+        speeds_full_hi: [N_full] exact physical speed (m/s)
+        t_full_hi:      [N_full] exact physical timestamps (seconds, step = 1/output_fps)
+        clip_start_idx: start index in ego_full_hi corresponding to t_master[start_frame]
+        clip_end_idx:   exclusive end index in ego_full_hi corresponding to t_master[end_frame - 1]
+    """
+    t_master = np.asarray(
+        meta["t_master_sec"] if "t_master_sec" in meta else meta["timestamps_sec"],
+        dtype=np.float64,
+    )
+    if "ego_raw_ts_sec" in meta and "ego_raw_poses_wds" in meta:
+        raw_ts = np.asarray(meta["ego_raw_ts_sec"], dtype=np.float64)
+        raw_poses = np.asarray(meta["ego_raw_poses_wds"], dtype=np.float64)
+    else:
+        raw_ts = t_master
+        raw_poses = np.asarray(meta["ego_to_wds"], dtype=np.float64)
+
+    # Deduplicate strictly ascending timestamps
+    order = np.argsort(raw_ts)
+    raw_ts = raw_ts[order]
+    raw_poses = raw_poses[order]
+    keep = np.concatenate([[True], np.diff(raw_ts) > 1e-5])
+    raw_ts = raw_ts[keep]
+    raw_poses = raw_poses[keep]
+
+    pos_raw = raw_poses[:, :3, 3].copy()
+    rots_raw = Rotation.from_matrix(raw_poses[:, :3, :3])
+    quats_raw = rots_raw.as_quat()
+    for i in range(1, len(quats_raw)):
+        if np.dot(quats_raw[i], quats_raw[i - 1]) < 0.0:
+            quats_raw[i] = -quats_raw[i]
+    quats_raw /= np.linalg.norm(quats_raw, axis=-1, keepdims=True).clip(min=1e-8)
+
+    # Strictly uniform physical-time 30.000 Hz grid across the full scene
+    dt_hi = 1.0 / float(output_fps)
+    t0_all = float(max(raw_ts[0], t_master[0]))
+    t1_all = float(min(raw_ts[-1], t_master[-1]))
+    t_full_hi = np.arange(t0_all, t1_all + 1e-6, dt_hi, dtype=np.float64)
+    t_query = np.clip(t_full_hi, raw_ts[0], raw_ts[-1])
+
+    cs_pos = CubicSpline(raw_ts, pos_raw, axis=0, bc_type="natural")
+    pos_hi = cs_pos(t_query)
+    slerp = Slerp(raw_ts, Rotation.from_quat(quats_raw))
+    quats_hi = slerp(t_query).as_quat()
+    for i in range(1, len(quats_hi)):
+        if np.dot(quats_hi[i], quats_hi[i - 1]) < 0.0:
+            quats_hi[i] = -quats_hi[i]
+
+    # Tiny physical-time Gaussian filter (40ms = ~1.2 frames @ 30fps) only removes high-freq IMU micro-buzz
+    sigma_frames = gentle_sigma_sec * float(output_fps)
+    if sigma_frames > 0.2 and len(t_full_hi) >= 7:
+        pos_hi = gaussian_filter1d(pos_hi, sigma=sigma_frames, axis=0, mode="nearest")
+        quats_hi = gaussian_filter1d(quats_hi, sigma=sigma_frames, axis=0, mode="nearest")
+        quats_hi /= np.linalg.norm(quats_hi, axis=-1, keepdims=True).clip(min=1e-8)
+
+    rot_hi = Rotation.from_quat(quats_hi).as_matrix()
+    ego_full_hi = np.zeros((len(t_full_hi), 4, 4), dtype=np.float64)
+    ego_full_hi[:, :3, :3] = rot_hi
+    ego_full_hi[:, :3, 3] = pos_hi
+    ego_full_hi[:, 3, 3] = 1.0
+
+    vel_hi = np.gradient(pos_hi, dt_hi, axis=0)
+    speeds_full_hi = np.linalg.norm(vel_hi, axis=1)
+
+    t_clip_start = float(t_master[max(0, min(start_frame, len(t_master) - 1))])
+    t_clip_end = float(t_master[max(0, min(end_frame - 1, len(t_master) - 1))])
+    clip_start_idx = int(np.searchsorted(t_full_hi, t_clip_start))
+    clip_end_idx = int(np.searchsorted(t_full_hi, t_clip_end, side="right"))
+    clip_start_idx = max(0, min(clip_start_idx, len(t_full_hi) - 2))
+    clip_end_idx = max(clip_start_idx + 2, min(clip_end_idx, len(t_full_hi)))
+    return ego_full_hi, speeds_full_hi, t_full_hi, clip_start_idx, clip_end_idx
 
 
 def generate_chase_camera_trajectory(
