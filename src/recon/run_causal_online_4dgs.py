@@ -659,11 +659,11 @@ def run_causal_online_4dgs_scene(
     start_frame: int = 25,
     num_render_frames: int = 80,
     warmup_frames: int = 25,
-    train_w: int = 960,
-    train_h: int = 540,
-    obs_window_frames: int = 24,
-    warmup_steps: int = 450,
-    stream_steps: int = 150,
+    train_w: int = 1120,
+    train_h: int = 630,
+    obs_window_frames: int = 28,
+    warmup_steps: int = 600,
+    stream_steps: int = 180,
     upsample_factor: int = 3,
     chase_cfg: Optional[ChaseCameraConfig] = None,
 ) -> Dict:
@@ -784,10 +784,10 @@ def run_causal_online_4dgs_scene(
     gc.collect()
     dggt_model = dggt_model.to(device).eval()
 
-    # Unified GPU differentiable world + moving actors + 360° learnable sky dome
-    static_gs = DynamicGaussianParamBank(max_points=1_500_000, track_actor_ids=False, device=device)
+    # Unified GPU differentiable world + moving actors + 360° learnable sky dome (high-end A100/G4/H100 budget)
+    static_gs = DynamicGaussianParamBank(max_points=2_200_000, track_actor_ids=False, device=device)
     dynamic_gs = DynamicGaussianParamBank(
-        max_points=250_000,
+        max_points=350_000,
         lr_means=2.5e-4,
         lr_sh0=4.5e-3,
         lr_scales=6.0e-3,
