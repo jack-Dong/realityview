@@ -310,11 +310,12 @@ def _shade_triangle(
     fresnel = (1.0 - ndotv) ** 4.0
 
     if material == "paint":
-        hemi = 0.42 + 0.30 * up_fac + 0.34 * ndotl
+        # Natural outdoor metallic pearl-white: avoids chalky overexposure on overcast/sunny asphalt
+        hemi = 0.38 + 0.28 * up_fac + 0.30 * ndotl
         diff = base_rgb * hemi
-        spec = np.array([1.0, 0.99, 0.98]) * (0.32 * (ndoth ** 28.0))
-        clearcoat = env_col * (0.14 + 0.32 * fresnel)
-        return np.clip(diff * 0.86 + clearcoat + spec, 0.0, 1.0)
+        spec = np.array([1.0, 0.99, 0.98]) * (0.28 * (ndoth ** 32.0))
+        clearcoat = env_col * (0.16 + 0.34 * fresnel)
+        return np.clip(diff * 0.80 + clearcoat * 0.85 + spec, 0.0, 0.94)
 
     if material == "glass":
         # Deep tinted Tesla panoramic roof glass with sleek cool sky reflections
@@ -343,8 +344,8 @@ def rasterize_tesla_ego_car(
 
     # 1) Realistic two-stage Ambient Occlusion ground shadow (wide soft penumbra + tight dark core)
     for pad_x, pad_y, blur_k, blur_s, strength in [
-        (0.32, 0.24, 35, 11.0, 0.36),  # soft ambient penumbra
-        (0.04, 0.04, 15, 4.5, 0.48),   # tight dark under-chassis occlusion core
+        (0.42, 0.32, 45, 14.0, 0.44),  # wide soft outdoor ambient penumbra
+        (0.06, 0.06, 17, 5.0, 0.62),   # deep dark under-chassis occlusion core
     ]:
         sh_ego = np.array([
             [-1.02 - pad_x, -0.96 - pad_y, 0.02],
