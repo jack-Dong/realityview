@@ -659,11 +659,11 @@ def run_causal_online_4dgs_scene(
     start_frame: int = 25,
     num_render_frames: int = 80,
     warmup_frames: int = 25,
-    train_w: int = 1120,
-    train_h: int = 630,
-    obs_window_frames: int = 28,
-    warmup_steps: int = 600,
-    stream_steps: int = 180,
+    train_w: int = 960,
+    train_h: int = 540,
+    obs_window_frames: int = 22,
+    warmup_steps: int = 1000,
+    stream_steps: int = 300,
     upsample_factor: int = 3,
     chase_cfg: Optional[ChaseCameraConfig] = None,
 ) -> Dict:
@@ -784,18 +784,31 @@ def run_causal_online_4dgs_scene(
     gc.collect()
     dggt_model = dggt_model.to(device).eval()
 
-    # Unified GPU differentiable world + moving actors + 360° learnable sky dome (high-end A100/G4/H100 budget)
-    static_gs = DynamicGaussianParamBank(max_points=2_200_000, track_actor_ids=False, device=device)
+    # Unified GPU differentiable world + moving actors + 360° learnable sky dome (v9 fast-converging LRs)
+    static_gs = DynamicGaussianParamBank(
+        max_points=2_200_000,
+        lr_means=3.0e-4,
+        lr_sh0=8.5e-3,
+        lr_sh1=6.5e-4,
+        lr_opas=8.0e-2,
+        lr_scales=1.2e-2,
+        lr_quats=3.0e-3,
+        track_actor_ids=False,
+        device=device,
+    )
     dynamic_gs = DynamicGaussianParamBank(
         max_points=350_000,
-        lr_means=2.5e-4,
-        lr_sh0=4.5e-3,
-        lr_scales=6.0e-3,
+        lr_means=3.5e-4,
+        lr_sh0=9.0e-3,
+        lr_sh1=6.5e-4,
+        lr_opas=8.0e-2,
+        lr_scales=1.2e-2,
+        lr_quats=3.0e-3,
         track_actor_ids=True,
         device=device,
     )
     sky_dome = SkyEnvMap(height=64, width=256, device=device)
-    sky_opt = torch.optim.Adam(sky_dome.parameters(), lr=2.2e-2)
+    sky_opt = torch.optim.Adam(sky_dome.parameters(), lr=3.0e-2)
     ssim_win_1d = _make_gaussian_window_1d(11, 1.5, device=device)
 
     # Spatial voxel hash sets for clean non-redundant LiDAR seeding
@@ -1077,8 +1090,8 @@ def run_causal_online_4dgs_scene(
                 has_col = best_score < 1e8
                 if has_col.any():
                     st_pts, best_rgb, dist_e = st_pts[has_col], best_rgb[has_col], dist_e[has_col]
-                    # Adaptive voxel size: 0.16m near (<25m), 0.35m mid (25..60m), 0.70m far
-                    vs = np.where(dist_e < 25.0, 0.16, np.where(dist_e < 60.0, 0.35, 0.70))
+                    # Tight adaptive voxel grid (0.10m near, 0.24m mid, 0.55m far) for crisp road/curb/barrier detail
+                    vs = np.where(dist_e < 25.0, 0.10, np.where(dist_e < 60.0, 0.24, 0.55))
                     vox = np.floor(st_pts / vs[:, None]).astype(np.int32)
                     keep_i = []
                     for i_p in range(len(vox)):
@@ -1088,12 +1101,12 @@ def run_causal_online_4dgs_scene(
                             keep_i.append(i_p)
                     if keep_i:
                         ki = np.asarray(keep_i, dtype=np.int32)
-                        scl = np.clip(0.012 * dist_e[ki], 0.055, 0.35)[:, None].repeat(3, axis=1).astype(np.float32)
+                        scl = np.clip(0.009 * dist_e[ki], 0.035, 0.24)[:, None].repeat(3, axis=1).astype(np.float32)
                         static_gs.append(
                             means=torch.from_numpy(st_pts[ki]),
                             rgbs=torch.from_numpy(best_rgb[ki]),
                             scales_m=torch.from_numpy(scl),
-                            init_opa=0.58,
+                            init_opa=0.68,
                         )
 
         # 3) Spatially-aligned DGGT Front-3 seeding ONLY for areas NOT yet covered (upper facades, trees, 190m skyline!)
@@ -1139,11 +1152,11 @@ def run_causal_online_4dgs_scene(
                 d_min = cv2.erode(d_m, np.ones((3, 3), np.uint8))
                 edge_bad = (d_max - d_min) > (0.12 * d_m + 0.45)
 
-                need_seed = (cur_alpha < 0.60) | ((cur_alpha >= 0.60) & (np.abs(cur_depth - d_m) > (0.18 * d_m + 1.0)))
-                # Stride-2 for near/mid (<30m), full density for far (>30m)
+                need_seed = (cur_alpha < 0.85) | ((cur_alpha >= 0.85) & (np.abs(cur_depth - d_m) > (0.14 * d_m + 0.75)))
+                # Dense checkerboard for near/mid (<=25m -> closes gaps between 32 LiDAR rings!), 100% for far (>25m)
                 yy, xx = np.mgrid[0:H_dggt, 0:W_dggt]
-                stride_ok = (d_m > 30.0) | (((yy % 2) == 0) & ((xx % 2) == 0))
-                mask = (~sky_dil) & (~dyn_dil) & (~edge_bad) & (d_m > 1.5) & (d_m < 185.0) & need_seed & stride_ok
+                stride_ok = (d_m > 25.0) | (((yy + xx) % 2) == 0)
+                mask = (~sky_dil) & (~dyn_dil) & (~edge_bad) & (d_m > 1.2) & (d_m < 185.0) & need_seed & stride_ok
                 if not mask.any():
                     continue
 
@@ -1156,11 +1169,10 @@ def run_causal_online_4dgs_scene(
                 pc = np.stack([xc, yc, zs], axis=-1)
                 pw = (c2w[:3, :3] @ pc.T).T + c2w[:3, 3]
                 cols = rgb_dg[mask]
-                px_s = np.clip(1.45 * zs / K_dg[0, 0], 0.04, 0.45)[:, None].repeat(3, axis=1).astype(np.float32)
+                px_s = np.clip(1.05 * zs / K_dg[0, 0], 0.030, 0.30)[:, None].repeat(3, axis=1).astype(np.float32)
 
-                # Subsample if huge (>18k/cam) to keep seeding lean
-                if pw.shape[0] > 18_000:
-                    sel = np.random.choice(pw.shape[0], 18_000, replace=False)
+                if pw.shape[0] > 42_000:
+                    sel = np.random.choice(pw.shape[0], 42_000, replace=False)
                     pw, cols, px_s = pw[sel], cols[sel], px_s[sel]
                 dggt_pts_list.append(pw)
                 dggt_rgb_list.append(cols)
@@ -1171,8 +1183,39 @@ def run_causal_online_4dgs_scene(
                     means=torch.from_numpy(np.concatenate(dggt_pts_list, axis=0)),
                     rgbs=torch.from_numpy(np.concatenate(dggt_rgb_list, axis=0)),
                     scales_m=torch.from_numpy(np.concatenate(dggt_scl_list, axis=0)),
-                    init_opa=0.45,
+                    init_opa=0.58,
                 )
+
+    def carve_static_floaters(curr_t: int) -> None:
+        """Instantly prune static Gaussians floating in open sky of the latest 6V frame."""
+        if static_gs.count < 5000 or curr_t not in obs_by_frame:
+            return
+        with torch.no_grad():
+            pts = static_gs.params["means"].data
+            keep = torch.ones(pts.shape[0], dtype=torch.bool, device=device)
+            for obs in obs_by_frame[curr_t]:
+                w2c = torch.from_numpy(obs.w2c).to(device)
+                K = torch.from_numpy(obs.K).to(device)
+                sky_m = torch.from_numpy(obs.sky_u8).to(device) > 127
+                if not sky_m.any():
+                    continue
+                pc = pts @ w2c[:3, :3].T + w2c[:3, 3].view(1, 3)
+                z = pc[:, 2]
+                in_z = keep & (z > 1.0) & (z < 190.0)
+                if not in_z.any():
+                    continue
+                zs = z.clamp(min=1e-3)
+                u = torch.round(K[0, 0] * (pc[:, 0] / zs) + K[0, 2]).long()
+                v = torch.round(K[1, 1] * (pc[:, 1] / zs) + K[1, 2]).long()
+                in_im = in_z & (u >= 0) & (u < train_w) & (v >= 0) & (v < train_h)
+                if not in_im.any():
+                    continue
+                idx = torch.nonzero(in_im, as_tuple=False).squeeze(-1)
+                is_sky = sky_m[v[idx], u[idx]]
+                if is_sky.any():
+                    keep[idx[is_sky]] = False
+            if int(keep.sum().item()) > 5000 and not keep.all():
+                static_gs.prune(keep)
 
     def optimize_causal_window(curr_t: int, num_steps: int, do_densify: bool = True) -> None:
         """Ultra-fast differentiable causal sliding-window 3DGS + SkyDome + DynamicActor optimization."""
@@ -1180,8 +1223,8 @@ def run_causal_online_4dgs_scene(
         if not avail_frames or static_gs.count == 0:
             return
 
-        # Build weighted sampling pool: 65% recent 6 frames, 35% older frames in causal window
-        recent_cut = max(avail_frames[0], curr_t - 6)
+        # Build weighted sampling pool: 75% recent 9 frames (intense focus on active scene!), 25% older frames
+        recent_cut = max(avail_frames[0], curr_t - 9)
         recent_views: List[CausalViewObs] = []
         older_views: List[CausalViewObs] = []
         for f_id in avail_frames:
@@ -1192,16 +1235,16 @@ def run_causal_online_4dgs_scene(
                 older_views.extend(vlist)
 
         ego_pos_t = torch.from_numpy(ego_to_wds_all[curr_t, :3, 3]).float().to(device)
-        densify_at = num_steps // 2 if do_densify and num_steps >= 80 else -1
+        densify_at = num_steps // 2 if do_densify and num_steps >= 100 else -1
 
         for step in range(num_steps):
             if step == densify_at:
-                static_gs.densify_and_prune(ego_pos_wds=ego_pos_t, radius_m=210.0, grad_thresh=0.00035, min_opa=0.025)
+                carve_static_floaters(curr_t)
+                static_gs.densify_and_prune(ego_pos_wds=ego_pos_t, radius_m=210.0, grad_thresh=0.00025, min_opa=0.035, max_add=45_000)
                 if dynamic_gs.count > 0:
-                    dynamic_gs.densify_and_prune(ego_pos_wds=None, grad_thresh=0.00040, min_opa=0.03, max_add=8_000)
+                    dynamic_gs.densify_and_prune(ego_pos_wds=None, grad_thresh=0.00030, min_opa=0.035, max_add=10_000)
 
-            # Sample 1 high-res 960x540 camera view (fast, crisp per-view gradients, zero OOM!)
-            if older_views and (np.random.rand() < 0.35):
+            if older_views and (np.random.rand() < 0.25):
                 obs = older_views[np.random.randint(len(older_views))]
             else:
                 obs = recent_views[np.random.randint(len(recent_views))]
@@ -1259,27 +1302,29 @@ def run_causal_online_4dgs_scene(
             if sky_mask.any():
                 l_sky_alpha = alpha[sky_mask].mean()
                 l_sky_rgb = (sky_rgb[sky_mask] - gt_rgb[sky_mask]).abs().mean()
-                loss = loss + 0.20 * l_sky_alpha + 0.15 * l_sky_rgb
+                loss = loss + 0.25 * l_sky_alpha + 0.15 * l_sky_rgb
             loss = loss + 0.005 * sky_dome.tv_loss()
 
-            # 3) Exact ±2cm azimuth-deskewed metric LiDAR Huber depth supervision!
+            # 3) Strong ±2cm azimuth-deskewed metric LiDAR Huber depth supervision (locks 3D geometry!)
             if obs.lidar_u.size > 20:
                 lu_t = torch.from_numpy(obs.lidar_u).long().to(device)
                 lv_t = torch.from_numpy(obs.lidar_v).long().to(device)
                 lz_t = torch.from_numpy(obs.lidar_z).float().to(device)
                 d_pred_l = ren_depth[lv_t, lu_t]
                 a_pred_l = alpha[lv_t, lu_t]
-                d_err = F.smooth_l1_loss(d_pred_l, lz_t, beta=0.40, reduction="none")
-                w_l = (0.35 + 0.65 * a_pred_l.detach()) / (1.0 + 0.03 * lz_t)
-                loss = loss + 0.22 * (d_err * w_l).mean()
+                d_err = F.smooth_l1_loss(d_pred_l, lz_t, beta=0.25, reduction="none")
+                w_l = (0.40 + 0.60 * a_pred_l.detach()) / (1.0 + 0.025 * lz_t)
+                loss = loss + 0.38 * (d_err * w_l).mean()
 
-            # 4) Novel-view (elevated chase camera) anti-needle / anti-blob scale & opacity regularization
+            # 4) Distance-adaptive anti-blob / anti-needle regularization (kills near cotton-ball blur!)
             max_s = scales.max(dim=-1).values
             min_s = scales.min(dim=-1).values
-            l_scale = F.relu(max_s - 0.36).mean()
-            l_aniso = F.relu(max_s / (min_s + 1e-4) - 6.0).mean()
+            dist_g = torch.norm(means.detach() - ego_pos_t.view(1, 3), dim=-1)
+            max_allowed = (0.0085 * dist_g).clamp(0.08, 0.42)
+            l_scale = F.relu(max_s - max_allowed).mean()
+            l_aniso = F.relu(max_s / (min_s + 1e-4) - 5.5).mean()
             l_opa_bin = (alpha * (1.0 - alpha)).mean()
-            loss = loss + 0.04 * l_scale + 0.008 * l_aniso + 0.0015 * l_opa_bin
+            loss = loss + 0.08 * l_scale + 0.010 * l_aniso + 0.002 * l_opa_bin
 
             loss.backward()
 
@@ -1377,7 +1422,7 @@ def run_causal_online_4dgs_scene(
                 c_ren, c_alp, _ = rasterization(
                     means=m_hi, quats=q_hi, scales=s_hi, opacities=o_hi, colors=sh_hi,
                     viewmats=w2c_ch, Ks=K_chase_t.unsqueeze(0), width=W_c, height=H_c,
-                    sh_degree=1, render_mode="RGB+ED", packed=True, near_plane=0.4, far_plane=250.0,
+                    sh_degree=1, render_mode="RGB+ED", packed=True, near_plane=2.6, far_plane=250.0,
                 )
                 sky_ch = sky_dome(c2w_ch, K_chase_t, H_c, W_c)
                 c_a = c_alp[0, ..., 0]
@@ -1397,7 +1442,7 @@ def run_causal_online_4dgs_scene(
                     d_ren, d_alp, _ = rasterization(
                         means=dm_hi, quats=dq_hi, scales=ds_hi, opacities=do_hi, colors=dsh_hi,
                         viewmats=w2c_ch, Ks=K_chase_t.unsqueeze(0), width=W_c, height=H_c,
-                        sh_degree=1, render_mode="RGB+ED", packed=True, near_plane=0.4, far_plane=250.0,
+                        sh_degree=1, render_mode="RGB+ED", packed=True, near_plane=2.6, far_plane=250.0,
                     )
                     da = d_alp[0, ..., 0].cpu().numpy()
                     dd = d_ren[0, ..., -1].cpu().numpy()

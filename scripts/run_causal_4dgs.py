@@ -105,11 +105,11 @@ def main() -> None:
     parser.add_argument("--start_frame", type=int, default=25)
     parser.add_argument("--num_render_frames", type=int, default=80)
     parser.add_argument("--warmup_frames", type=int, default=25)
-    parser.add_argument("--train_w", type=int, default=1120)
-    parser.add_argument("--train_h", type=int, default=630)
-    parser.add_argument("--obs_window_frames", type=int, default=28)
-    parser.add_argument("--warmup_steps", type=int, default=600)
-    parser.add_argument("--stream_steps", type=int, default=180)
+    parser.add_argument("--train_w", type=int, default=960)
+    parser.add_argument("--train_h", type=int, default=540)
+    parser.add_argument("--obs_window_frames", type=int, default=22)
+    parser.add_argument("--warmup_steps", type=int, default=1000)
+    parser.add_argument("--stream_steps", type=int, default=300)
     parser.add_argument("--upsample_factor", type=int, default=3)
     parser.add_argument("--skip_prepare", action="store_true")
     parser.add_argument("--no_masked_difix", action="store_true")
@@ -178,7 +178,7 @@ def main() -> None:
             scene_dir=scene_dir,
             recon_dir=v8_dir,
             rgb_subdir="chase_rgb",
-            method_label=f"Causal Online 4DGS v8 (Pure Optical {m['output_fps']}fps 720p)",
+            method_label=f"Causal Online 4DGS v9 (Pure Optical {m['output_fps']}fps 720p)",
             start_frame=m["start_frame"],
             max_frames=m["num_frames"],
             upsample_factor=m["upsample_factor"],
@@ -189,7 +189,7 @@ def main() -> None:
             scene_dir=scene_dir,
             recon_dir=v8_dir,
             rgb_subdir="chase_difix_rgb",
-            method_label=f"Causal Online 4DGS v8 + Alpha-Masked Fill ({m['output_fps']}fps 720p)",
+            method_label=f"Causal Online 4DGS v9 + Alpha-Masked Fill ({m['output_fps']}fps 720p)",
             start_frame=m["start_frame"],
             max_frames=m["num_frames"],
             upsample_factor=m["upsample_factor"],

@@ -21,11 +21,11 @@ from scipy.spatial.transform import Rotation, Slerp
 
 @dataclass
 class ChaseCameraConfig:
-    back_offset_m: float = 8.60
+    back_offset_m: float = 8.40
     side_offset_m: float = 0.0
-    height_m: float = 5.10
+    height_m: float = 4.25
     look_ahead_m: float = 16.0
-    look_height_m: float = 0.60
+    look_height_m: float = 0.65
     fov_deg: float = 68.0
     width: int = 1280
     height: int = 720
