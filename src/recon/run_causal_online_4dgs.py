@@ -160,22 +160,51 @@ class SkyEnvMap(nn.Module):
         return self._ray_cache[key]
 
     def forward(self, c2w: torch.Tensor, K: torch.Tensor, H: int, W: int) -> torch.Tensor:
-        """Render sky RGB [H, W, 3] in [0, 1] for camera pose c2w [4, 4] in W_ds."""
+        """Render sky RGB [H, W, 3] in [0, 1] for camera pose c2w [4, 4] in W_ds.
+
+        Lower hemisphere (below horizon, dirs_w.y > 0.04 in OpenCV W_ds) is locked to neutral
+        dark asphalt so bright sky can NEVER bleed through ground/sidewalk semi-transparencies.
+        """
         dirs_c = self._get_cam_rays(H, W, K)                         # [H, W, 3]
         dirs_w = torch.matmul(dirs_c, c2w[:3, :3].T)                 # [H, W, 3]
         az = torch.atan2(dirs_w[..., 0], dirs_w[..., 2]) / math.pi   # [-1, 1]
-        # In W_ds OpenCV convention, -Y is world UP -> zenith -> grid_y = -1, nadir -> grid_y = +1
         el = torch.asin(dirs_w[..., 1].clamp(-0.9999, 0.9999)) / (0.5 * math.pi)  # [-1 (up), +1 (down)]
         grid = torch.stack([az, el], dim=-1).unsqueeze(0)            # [1, H, W, 2]
         tex = torch.sigmoid(self.sky_logits)                         # [1, 3, H_s, W_s]
-        out = F.grid_sample(tex, grid, mode="bilinear", padding_mode="border", align_corners=True)
-        return out[0].permute(1, 2, 0)                               # [H, W, 3]
+        sky_out = F.grid_sample(tex, grid, mode="bilinear", padding_mode="border", align_corners=True)[0].permute(1, 2, 0)
+        # Smoothly transition rays below horizon (+Y down in W_ds) to dark neutral asphalt grey
+        below_w = torch.sigmoid((dirs_w[..., 1] - 0.04) * 32.0).unsqueeze(-1)
+        asphalt = torch.tensor([0.30, 0.32, 0.34], device=dirs_w.device).view(1, 1, 3)
+        return sky_out * (1.0 - below_w) + asphalt * below_w
 
     def tv_loss(self) -> torch.Tensor:
         tex = torch.sigmoid(self.sky_logits)
         dh = (tex[:, :, 1:, :] - tex[:, :, :-1, :]).abs().mean()
         dw = (tex[:, :, :, 1:] - tex[:, :, :, :-1]).abs().mean()
         return dh + dw
+
+
+class CamExposureAffine(nn.Module):
+    """Per-camera 3-channel affine exposure/WB calibration anchored to CAM_FRONT (c=0).
+
+    nuScenes' 6 cameras have independent auto-exposure; factoring out exposure differences
+    prevents Adam from placing floating dark/bright confetti Gaussians in front of side/rear cameras!
+    """
+
+    def __init__(self, num_cams: int = 6, device: str = "cuda") -> None:
+        super().__init__()
+        self.gain = nn.Parameter(torch.ones((num_cams, 3), dtype=torch.float32, device=device))
+        self.bias = nn.Parameter(torch.zeros((num_cams, 3), dtype=torch.float32, device=device))
+
+    def apply(self, rgb: torch.Tensor, cam_id: int) -> torch.Tensor:
+        if cam_id == 0:
+            return rgb
+        g = self.gain[cam_id].clamp(0.82, 1.22).view(1, 1, 3)
+        b = self.bias[cam_id].clamp(-0.10, 0.10).view(1, 1, 3)
+        return (rgb * g + b).clamp(0.0, 1.0)
+
+    def reg_loss(self) -> torch.Tensor:
+        return ((self.gain[1:] - 1.0) ** 2).mean() + (self.bias[1:] ** 2).mean()
 
 
 class CausalActorTrack:
@@ -517,7 +546,8 @@ class DynamicGaussianParamBank:
         quats = F.normalize(self.params["quats"], dim=-1)
         scales = torch.exp(self.params["scales"]).clamp(0.006, 1.8)
         opas = torch.sigmoid(self.params["opas"])
-        sh = torch.cat([self.params["sh0"], self.params["sh1"]], dim=1)  # [N, 4, 3]
+        # Pure Lambertian sh_degree=0 ([N, 1, 3]) prevents grazing-angle SH1 confetti on elevated chase views!
+        sh = self.params["sh0"]
         return means, quats, scales, opas, sh
 
 
@@ -808,7 +838,13 @@ def run_causal_online_4dgs_scene(
         device=device,
     )
     sky_dome = SkyEnvMap(height=64, width=256, device=device)
-    sky_opt = torch.optim.Adam(sky_dome.parameters(), lr=3.0e-2)
+    cam_exp = CamExposureAffine(num_cams=6, device=device)
+    sky_opt = torch.optim.Adam(
+        [
+            {"params": list(sky_dome.parameters()), "lr": 3.0e-2},
+            {"params": list(cam_exp.parameters()), "lr": 1.0e-2},
+        ]
+    )
     ssim_win_1d = _make_gaussian_window_1d(11, 1.5, device=device)
 
     # Spatial voxel hash sets for clean non-redundant LiDAR seeding
@@ -899,7 +935,7 @@ def run_causal_online_4dgs_scene(
 
         if not parts:
             z0 = torch.empty((0,), device=device)
-            return z0.view(0, 3), z0.view(0, 4), z0.view(0, 3), z0, z0.view(0, 4, 3), 0, None
+            return z0.view(0, 3), z0.view(0, 4), z0.view(0, 3), z0, z0.view(0, 1, 3), 0, None
         if len(parts) == 1:
             return (*parts[0], n_static, vis_dyn_idx)
         cat = tuple(torch.cat([p[i] for p in parts], dim=0) for i in range(5))
@@ -1134,7 +1170,7 @@ def run_causal_online_4dgs_scene(
                         r_cur, a_cur, _ = rasterization(
                             means=sm, quats=sq, scales=ss, opacities=so, colors=ssh,
                             viewmats=w2c_t, Ks=K_t, width=W_dggt, height=H_dggt,
-                            sh_degree=1, render_mode="RGB+ED", packed=True,
+                            sh_degree=0, render_mode="RGB+ED", packed=True,
                         )
                         cur_alpha = a_cur[0, ..., 0].cpu().numpy()
                         cur_depth = r_cur[0, ..., -1].cpu().numpy()
@@ -1147,16 +1183,15 @@ def run_causal_online_4dgs_scene(
                 dyn_dg = cv2.resize(cam_moving_excl[c].astype(np.uint8) * 255, (W_dggt, H_dggt), interpolation=cv2.INTER_NEAREST) > 127
                 dyn_dil = cv2.dilate(dyn_dg.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
 
-                # Local 3x3 depth-edge flying-point filter
+                # Strict 3x3 depth-edge flying-point filter eliminates stretched tree/pole confetti!
                 d_max = cv2.dilate(d_m, np.ones((3, 3), np.uint8))
                 d_min = cv2.erode(d_m, np.ones((3, 3), np.uint8))
-                edge_bad = (d_max - d_min) > (0.12 * d_m + 0.45)
+                edge_bad = (d_max - d_min) > (0.08 * d_m + 0.30)
 
-                need_seed = (cur_alpha < 0.85) | ((cur_alpha >= 0.85) & (np.abs(cur_depth - d_m) > (0.14 * d_m + 0.75)))
-                # Dense checkerboard for near/mid (<=25m -> closes gaps between 32 LiDAR rings!), 100% for far (>25m)
+                need_seed = (cur_alpha < 0.80) | ((cur_alpha >= 0.80) & (np.abs(cur_depth - d_m) > (0.15 * d_m + 0.85)))
                 yy, xx = np.mgrid[0:H_dggt, 0:W_dggt]
-                stride_ok = (d_m > 25.0) | (((yy + xx) % 2) == 0)
-                mask = (~sky_dil) & (~dyn_dil) & (~edge_bad) & (d_m > 1.2) & (d_m < 185.0) & need_seed & stride_ok
+                stride_ok = (d_m > 28.0) | (((yy + xx) % 2) == 0)
+                mask = (~sky_dil) & (~dyn_dil) & (~edge_bad) & (d_m > 1.5) & (d_m < 185.0) & need_seed & stride_ok
                 if not mask.any():
                     continue
 
@@ -1169,21 +1204,22 @@ def run_causal_online_4dgs_scene(
                 pc = np.stack([xc, yc, zs], axis=-1)
                 pw = (c2w[:3, :3] @ pc.T).T + c2w[:3, 3]
                 cols = rgb_dg[mask]
-                px_s = np.clip(1.05 * zs / K_dg[0, 0], 0.030, 0.30)[:, None].repeat(3, axis=1).astype(np.float32)
+                px_s = np.clip(1.05 * zs / K_dg[0, 0], 0.032, 0.30)[:, None].repeat(3, axis=1).astype(np.float32)
 
-                if pw.shape[0] > 42_000:
-                    sel = np.random.choice(pw.shape[0], 42_000, replace=False)
+                if pw.shape[0] > 30_000:
+                    sel = np.random.choice(pw.shape[0], 30_000, replace=False)
                     pw, cols, px_s = pw[sel], cols[sel], px_s[sel]
                 dggt_pts_list.append(pw)
                 dggt_rgb_list.append(cols)
                 dggt_scl_list.append(px_s)
 
             if dggt_pts_list:
+                # Gentle init_opa=0.32 so noisy DGGT edge seeds get pruned cleanly while true surfaces grow opaque!
                 static_gs.append(
                     means=torch.from_numpy(np.concatenate(dggt_pts_list, axis=0)),
                     rgbs=torch.from_numpy(np.concatenate(dggt_rgb_list, axis=0)),
                     scales_m=torch.from_numpy(np.concatenate(dggt_scl_list, axis=0)),
-                    init_opa=0.58,
+                    init_opa=0.32,
                 )
 
     def carve_static_floaters(curr_t: int) -> None:
@@ -1272,7 +1308,7 @@ def run_causal_online_4dgs_scene(
                 Ks=K_t,
                 width=train_w,
                 height=train_h,
-                sh_degree=1,
+                sh_degree=0,
                 render_mode="RGB+ED",
                 packed=True,
                 near_plane=0.5,
@@ -1286,7 +1322,9 @@ def run_causal_online_4dgs_scene(
             alpha = alphas[0, ..., 0]  # [H, W]
 
             sky_rgb = sky_dome(c2w_t, K_t[0], train_h, train_w)
-            pred_rgb = (fg_rgb + (1.0 - alpha.unsqueeze(-1)) * sky_rgb).clamp(0.0, 1.0)
+            pred_base = (fg_rgb + (1.0 - alpha.unsqueeze(-1)) * sky_rgb).clamp(0.0, 1.0)
+            # Per-camera affine exposure calibration prevents cross-camera exposure mismatch floaters!
+            pred_rgb = cam_exp.apply(pred_base, obs.cam_id)
 
             gt_rgb = torch.from_numpy(obs.rgb_u8).to(device).float() / 255.0
             sky_mask = torch.from_numpy(obs.sky_u8).to(device) > 127
@@ -1296,13 +1334,16 @@ def run_causal_online_4dgs_scene(
             vm3 = valid_mask.unsqueeze(-1).float()
             l1_loss = ((pred_rgb - gt_rgb).abs() * vm3).sum() / (vm3.sum() * 3.0 + 1e-6)
             ssim_l = fast_ssim_loss(pred_rgb, gt_rgb, valid_mask=valid_mask, win_1d=ssim_win_1d)
-            loss = 0.80 * l1_loss + 0.20 * ssim_l
+            loss = 0.80 * l1_loss + 0.20 * ssim_l + 0.02 * cam_exp.reg_loss()
 
-            # 2) Sky opacity suppression + smooth 360° sky dome supervision
+            # 2) Sky opacity suppression + non-sky watertight alpha completeness prior (kills ground gaps!)
             if sky_mask.any():
                 l_sky_alpha = alpha[sky_mask].mean()
                 l_sky_rgb = (sky_rgb[sky_mask] - gt_rgb[sky_mask]).abs().mean()
                 loss = loss + 0.25 * l_sky_alpha + 0.15 * l_sky_rgb
+            non_sky_valid = (~sky_mask) & valid_mask
+            if non_sky_valid.any():
+                loss = loss + 0.12 * F.relu(0.96 - alpha[non_sky_valid]).mean()
             loss = loss + 0.005 * sky_dome.tv_loss()
 
             # 3) Strong ±2cm azimuth-deskewed metric LiDAR Huber depth supervision (locks 3D geometry!)
@@ -1404,7 +1445,7 @@ def run_causal_online_4dgs_scene(
             r_f0, a_f0, _ = rasterization(
                 means=means, quats=quats, scales=scales, opacities=opas, colors=sh,
                 viewmats=w2c_f0, Ks=K_f0, width=train_w, height=train_h,
-                sh_degree=1, render_mode="RGB+ED", packed=True,
+                sh_degree=0, render_mode="RGB+ED", packed=True,
             )
             sky_f0 = sky_dome(c2w_f0, K_f0[0], train_h, train_w)
             pred_f0 = (r_f0[0, ..., :3] + (1.0 - a_f0[0, ..., 0:1]) * sky_f0).clamp(0.0, 1.0).cpu().numpy()
@@ -1422,7 +1463,7 @@ def run_causal_online_4dgs_scene(
                 c_ren, c_alp, _ = rasterization(
                     means=m_hi, quats=q_hi, scales=s_hi, opacities=o_hi, colors=sh_hi,
                     viewmats=w2c_ch, Ks=K_chase_t.unsqueeze(0), width=W_c, height=H_c,
-                    sh_degree=1, render_mode="RGB+ED", packed=True, near_plane=2.6, far_plane=250.0,
+                    sh_degree=0, render_mode="RGB+ED", packed=True, near_plane=2.6, far_plane=250.0,
                 )
                 sky_ch = sky_dome(c2w_ch, K_chase_t, H_c, W_c)
                 c_a = c_alp[0, ..., 0]
@@ -1442,7 +1483,7 @@ def run_causal_online_4dgs_scene(
                     d_ren, d_alp, _ = rasterization(
                         means=dm_hi, quats=dq_hi, scales=ds_hi, opacities=do_hi, colors=dsh_hi,
                         viewmats=w2c_ch, Ks=K_chase_t.unsqueeze(0), width=W_c, height=H_c,
-                        sh_degree=1, render_mode="RGB+ED", packed=True, near_plane=2.6, far_plane=250.0,
+                        sh_degree=0, render_mode="RGB+ED", packed=True, near_plane=2.6, far_plane=250.0,
                     )
                     da = d_alp[0, ..., 0].cpu().numpy()
                     dd = d_ren[0, ..., -1].cpu().numpy()
@@ -1516,7 +1557,7 @@ def run_causal_online_4dgs_scene(
 
     if use_masked_difix and difix3d_root is not None and (difix3d_root / "src" / "pipeline_difix.py").exists():
         t_df0 = time.time()
-        difix_engine = "alpha_masked_difix_ref"
+        difix_engine = "hybrid_temporal_difix_ref"
         difix_full = run_temporal_difix_ref(
             raw_rgb_frames=telea_list,
             ref_front_frames=ref_list,
@@ -1527,13 +1568,15 @@ def run_causal_online_4dgs_scene(
             difix3d_root=difix3d_root,
             ref_refresh_stride=1,
             device=device,
-            pre_warm_alpha=0.25,
-            post_ema_alpha=0.35,
+            pre_warm_alpha=0.32,
+            post_ema_alpha=0.52,
             color_sigma=0.095,
             far_sharpen_strength=0.0,  # ZERO artificial unsharp ringing!
         )
+        # Hybrid optical+Difix blend: 42% pure optical 4DGS anchor keeps text/lines truthful while
+        # 58% temporally-locked Difix-Ref polishes elevated novel-view crispness (100% inside holes)!
         for raw_u8, dfx_u8, hw in zip(rgb_list, difix_full, hole_weights):
-            w3 = hw[..., None]
+            w3 = np.clip(0.58 + 0.42 * hw, 0.0, 1.0)[..., None]
             blended = np.clip(raw_u8.astype(np.float32) * (1.0 - w3) + dfx_u8.astype(np.float32) * w3, 0, 255).astype(np.uint8)
             refined_list.append(blended)
         difix_time_sec = time.time() - t_df0
@@ -1566,7 +1609,7 @@ def run_causal_online_4dgs_scene(
     warp_err_masked = compute_warp_error(refined_list)
 
     metrics = {
-        "method": f"Causal-Online-4DGS v8 (Plan A: 6V {train_w}x{train_h} + 360° Deskewed LiDAR + Canonical Moving Actors + SkyDome + Alpha-Masked Hole Fill)",
+        "method": f"Causal-Online-4DGS v10 (Plan A: 6V {train_w}x{train_h} sh0 + CamExposure + Lower-Hemi Asphalt Lock + Watertight Alpha Prior + Hybrid Temporal Difix-Ref)",
         "difix_engine": difix_engine,
         "resolution": f"{chase_cfg.width}x{chase_cfg.height}",
         "scene": scene_dir.name,

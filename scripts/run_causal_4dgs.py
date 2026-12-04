@@ -173,23 +173,23 @@ def main() -> None:
         )
         all_metrics.append(m)
 
-        # Overlay 1: 100% Pure Optical Causal Online 4DGS (ZERO AI hallucination, ZERO boiling!)
+        # Overlay 1: 100% Pure Optical Causal Online 4DGS (sh0 + CamExposure + Lower-Hemi Asphalt Lock)
         compose_reality_view(
             scene_dir=scene_dir,
             recon_dir=v8_dir,
             rgb_subdir="chase_rgb",
-            method_label=f"Causal Online 4DGS v9 (Pure Optical {m['output_fps']}fps 720p)",
+            method_label=f"Causal Online 4DGS v10 (Pure Optical {m['output_fps']}fps 720p)",
             start_frame=m["start_frame"],
             max_frames=m["num_frames"],
             upsample_factor=m["upsample_factor"],
             chase_cfg=chase_cfg,
         )
-        # Overlay 2: Alpha-Confidence-Masked Hole-Filled Causal Online 4DGS
+        # Overlay 2: Hybrid Temporally-Locked Causal Online 4DGS + Difix-Ref
         compose_reality_view(
             scene_dir=scene_dir,
             recon_dir=v8_dir,
             rgb_subdir="chase_difix_rgb",
-            method_label=f"Causal Online 4DGS v9 + Alpha-Masked Fill ({m['output_fps']}fps 720p)",
+            method_label=f"Causal Online 4DGS v10 + Hybrid Difix-Ref ({m['output_fps']}fps 720p)",
             start_frame=m["start_frame"],
             max_frames=m["num_frames"],
             upsample_factor=m["upsample_factor"],
