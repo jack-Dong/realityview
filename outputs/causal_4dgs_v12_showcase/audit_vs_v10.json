@@ -1,0 +1,14 @@
+{
+  "vtag": "v12",
+  "mean_psnr_v10": 23.63,
+  "mean_psnr_cur": 25.963,
+  "mse_reduction_pct": 33.38,
+  "ssim_err_reduction_pct": 25.3,
+  "hole_reduction_pct": 68.44,
+  "warp_raw_reduction_pct": 14.42,
+  "warp_difix_reduction_pct": 15.13,
+  "far_diff_hyb_v10": 8.766,
+  "far_diff_hyb_cur": 9.663,
+  "far_diff_pure_cur": 9.584,
+  "far_diff_reduction_pct": -10.23
+}

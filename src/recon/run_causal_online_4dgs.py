@@ -608,7 +608,7 @@ class DynamicGaussianParamBank:
         quats = F.normalize(self.params["quats"], dim=-1)
         scales = torch.exp(self.params["scales"]).clamp(0.006, 1.4)
         opas = torch.sigmoid(self.params["opas"])
-        sh = self.params["sh0"]  # [N, 1, 3] pure Lambertian sh0 -> ZERO elevated-view purple/white flecks!
+        sh = torch.cat([self.params["sh0"], self.params["sh1"]], dim=1)  # [N, 4, 3] strongly regularized SH=1!
         return means, quats, scales, opas, sh
 
 
@@ -953,7 +953,7 @@ def run_keyframe_hybrid_polish(
             else:
                 # Sub-frame: zero-boiling bicubic 3D reprojection of prior polished frame fused with crisp optical 4DGS!
                 if warped_pol is not None and cons_w is not None:
-                    sub_w = 0.82 * cons_w
+                    sub_w = 0.86 * cons_w
                     pol_f32 = np.clip(tel_f32 * (1.0 - sub_w) + warped_pol * sub_w, 0.0, 1.0)
                 else:
                     pol_f32 = tel_f32
@@ -1187,7 +1187,7 @@ def run_causal_online_4dgs_scene(
 
         if not parts:
             z0 = torch.empty((0,), device=device)
-            return z0.view(0, 3), z0.view(0, 4), z0.view(0, 3), z0, z0.view(0, 1, 3), 0, None
+            return z0.view(0, 3), z0.view(0, 4), z0.view(0, 3), z0, z0.view(0, 4, 3), 0, None
         if len(parts) == 1:
             return (*parts[0], n_static, vis_dyn_idx)
         cat = tuple(torch.cat([p[i] for p in parts], dim=0) for i in range(5))
@@ -1459,7 +1459,7 @@ def run_causal_online_4dgs_scene(
                             means=sm, quats=sq, scales=ss, opacities=so, colors=ssh,
                             viewmats=torch.from_numpy(w2c).to(device).unsqueeze(0),
                             Ks=torch.from_numpy(K_dg).to(device).unsqueeze(0),
-                            width=W_dggt, height=H_dggt, sh_degree=0, render_mode="RGB+ED",
+                            width=W_dggt, height=H_dggt, sh_degree=1, render_mode="RGB+ED",
                             packed=True, rasterize_mode="antialiased",
                         )
                         cur_alpha = a_cur[0, ..., 0].cpu().numpy()
@@ -1604,7 +1604,7 @@ def run_causal_online_4dgs_scene(
                 Ks=obs.K_t,
                 width=train_w,
                 height=train_h,
-                sh_degree=0,
+                sh_degree=1,
                 render_mode="RGB+ED",
                 packed=True,
                 absgrad=True,
@@ -1624,11 +1624,12 @@ def run_causal_online_4dgs_scene(
             pred_rgb = cam_exp.apply(pred_base, obs.cam_id)
             gt_rgb = obs.rgb_u8_t.float() * (1.0 / 255.0)
 
-            # 1) Photometric L1 + SSIM + per-camera exposure calibration (pure Lambertian sh0 -> zero elevated flecks!)
+            # 1) Photometric L1 + SSIM + strongly regularized SH1 + per-camera exposure calibration
             vm3 = obs.valid_mask_t.unsqueeze(-1).float()
             l1_loss = ((pred_rgb - gt_rgb).abs() * vm3).sum() / (vm3.sum() * 3.0 + 1e-6)
             ssim_l = fast_ssim_loss(pred_rgb, gt_rgb, valid_mask=obs.valid_mask_t, win_1d=ssim_win_1d)
-            loss = 0.80 * l1_loss + 0.20 * ssim_l + 0.02 * cam_exp.reg_loss()
+            sh1_reg = (sh[:, 1:, :] ** 2).mean()
+            loss = 0.80 * l1_loss + 0.20 * ssim_l + 0.08 * sh1_reg + 0.02 * cam_exp.reg_loss()
 
             # 2) Sky opacity suppression + watertight alpha>=0.97 completeness prior
             if obs.sky_mask_t.any():
@@ -1684,8 +1685,8 @@ def run_causal_online_4dgs_scene(
                                 dynamic_gs.grad_acc.index_add_(0, local_dy_ids, gnorm[dy_m])
                                 dynamic_gs.grad_cnt.index_add_(0, local_dy_ids, torch.ones_like(gnorm[dy_m]))
 
-            # True post-step parameter-update age damping -> actually freezes converged 3D world despite Adam!
-            static_gs.step_with_age_damping(curr_frame=curr_t, mid_age=3, old_age=7, mid_damp=0.20, old_damp=0.04)
+            # Full unconstrained optimization so distant Gaussians refine & prune floaters cleanly as ego approaches!
+            static_gs.optimizer.step()
             if dynamic_gs.optimizer is not None:
                 dynamic_gs.optimizer.step()
             sky_opt.step()
@@ -1709,12 +1710,12 @@ def run_causal_online_4dgs_scene(
         densify_steps=(warmup_steps // 4, warmup_steps // 2, (3 * warmup_steps) // 4),
         frontier_steps=180,
     )
-    # Decay SkyDome & CamExposure LRs after warmup -> eliminates 10Hz sky/exposure flicker!
-    sky_opt.param_groups[0]["lr"] = 1.5e-3
-    sky_opt.param_groups[1]["lr"] = 1.5e-3
+    # Calm SkyDome & CamExposure LRs after warmup -> smooth sky without 10Hz flicker!
+    sky_opt.param_groups[0]["lr"] = 3.0e-3
+    sky_opt.param_groups[1]["lr"] = 2.0e-3
 
     # =========================================================================
-    # PHASE 2: Strictly Causal Online Streaming Loop (~30k Total Steps/Scene!)
+    # PHASE 2: Strictly Causal Online Streaming Loop (~30k Steps + Dual-State 30Hz!)
     # =========================================================================
     chase_rgb_frames: List[Optional[np.ndarray]] = [None] * num_hi_frames
     chase_alpha_frames: List[Optional[np.ndarray]] = [None] * num_hi_frames
@@ -1726,7 +1727,37 @@ def run_causal_online_4dgs_scene(
     chase_alphas_mean: List[float] = []
     H_c, W_c = chase_cfg.height, chase_cfg.width
 
-    for f in tqdm(range(actual_start, end_frame), desc=f"CausalOnline4DGS-v12[{scene_dir.name}]"):
+    for f in tqdm(range(actual_start, end_frame), desc=f"CausalOnline4DGS-v13[{scene_dir.name}]"):
+        hi_tasks = frame_to_hi_tasks.get(f, [])
+        n_tasks = len(hi_tasks)
+
+        # Dual-State Causal 30Hz Pre-Render: capture prior converged state S_{f-1} at exact 30fps poses
+        # BEFORE updating to S_f -> smooths 10Hz optimization delta across 3 sub-frames (1/3, 2/3, 1.0)
+        # with ZERO motion blur and ZERO moving-car ghosting (exact same camera & causal actor poses)!
+        prev_state_cache: Dict[int, Tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        task_packs: List[Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]] = []
+        with torch.no_grad():
+            for k_i, (hi_idx, t_hi) in enumerate(hi_tasks):
+                pack_hi = precompute_actor_pose_pack(actor_tracks, t_hi, f, device)
+                task_packs.append(pack_hi)
+                if k_i < n_tasks - 1 and static_gs.count > 0:
+                    m_p, q_p, s_p, o_p, sh_p, _, _ = assemble_gaussians_from_pack(pack_hi)
+                    c2w_ch = torch.from_numpy(chase_c2w[hi_idx]).float().to(device)
+                    w2c_ch = torch.from_numpy(chase_w2c[hi_idx]).float().to(device).unsqueeze(0)
+                    p_ren, p_alp, _ = rasterization(
+                        means=m_p, quats=q_p, scales=s_p, opacities=o_p, colors=sh_p,
+                        viewmats=w2c_ch, Ks=K_chase_t.unsqueeze(0), width=W_c, height=H_c,
+                        sh_degree=1, render_mode="RGB+ED", packed=True, rasterize_mode="antialiased",
+                        near_plane=2.6, far_plane=250.0,
+                    )
+                    sky_p = sky_dome(c2w_ch, K_chase_t, H_c, W_c)
+                    pa = p_alp[0, ..., 0]
+                    prgb = (p_ren[0, ..., :3] + (1.0 - pa.unsqueeze(-1)) * sky_p).clamp(0.0, 1.0).cpu().numpy().astype(np.float32)
+                    pa_np = pa.cpu().numpy().astype(np.float32)
+                    pd_np = p_ren[0, ..., -1].cpu().numpy().astype(np.float32)
+                    pd_np = np.where(pa_np > 0.25, pd_np, 200.0).astype(np.float32)
+                    prev_state_cache[k_i] = (prgb, pa_np, pd_np)
+
         do_dg = ((f - actual_start) % window_stride == 0) or (f == end_frame - 1)
         ingest_causal_frame(f, run_dggt_seed=do_dg)
 
@@ -1752,7 +1783,7 @@ def run_causal_online_4dgs_scene(
             r_f0, a_f0, _ = rasterization(
                 means=means, quats=quats, scales=scales, opacities=opas, colors=sh,
                 viewmats=obs_f0.w2c_t, Ks=obs_f0.K_t, width=train_w, height=train_h,
-                sh_degree=0, render_mode="RGB+ED", packed=True, rasterize_mode="antialiased",
+                sh_degree=1, render_mode="RGB+ED", packed=True, rasterize_mode="antialiased",
             )
             sky_f0 = sky_dome.sample_precomputed(obs_f0.sky_grid_fp16, obs_f0.sky_below_fp16)
             pred_f0 = (r_f0[0, ..., :3] + (1.0 - a_f0[0, ..., 0:1]) * sky_f0).clamp(0.0, 1.0).cpu().numpy()
@@ -1761,8 +1792,8 @@ def run_causal_online_4dgs_scene(
             front_ssims.append(float(structural_similarity(gt_f0, pred_f0, channel_axis=2, data_range=1.0)))
 
             ref_front_u8 = imageio.imread(scene_dir / "images" / f"{f:03d}_0.jpg")[:, :, :3]
-            for hi_idx, t_hi in frame_to_hi_tasks.get(f, []):
-                pack_hi = precompute_actor_pose_pack(actor_tracks, t_hi, f, device)
+            for k_i, (hi_idx, t_hi) in enumerate(hi_tasks):
+                pack_hi = task_packs[k_i]
                 m_hi, q_hi, s_hi, o_hi, sh_hi, _, _ = assemble_gaussians_from_pack(pack_hi)
                 c2w_ch = torch.from_numpy(chase_c2w[hi_idx]).float().to(device)
                 w2c_ch = torch.from_numpy(chase_w2c[hi_idx]).float().to(device).unsqueeze(0)
@@ -1770,17 +1801,27 @@ def run_causal_online_4dgs_scene(
                 c_ren, c_alp, _ = rasterization(
                     means=m_hi, quats=q_hi, scales=s_hi, opacities=o_hi, colors=sh_hi,
                     viewmats=w2c_ch, Ks=K_chase_t.unsqueeze(0), width=W_c, height=H_c,
-                    sh_degree=0, render_mode="RGB+ED", packed=True, rasterize_mode="antialiased",
+                    sh_degree=1, render_mode="RGB+ED", packed=True, rasterize_mode="antialiased",
                     near_plane=2.6, far_plane=250.0,
                 )
                 sky_ch = sky_dome(c2w_ch, K_chase_t, H_c, W_c)
                 c_a = c_alp[0, ..., 0]
-                c_rgb = (c_ren[0, ..., :3] + (1.0 - c_a.unsqueeze(-1)) * sky_ch).clamp(0.0, 1.0)
-                c_rgb_u8 = (c_rgb.cpu().numpy() * 255.0).astype(np.uint8)
+                c_rgb_f32 = (c_ren[0, ..., :3] + (1.0 - c_a.unsqueeze(-1)) * sky_ch).clamp(0.0, 1.0).cpu().numpy().astype(np.float32)
 
                 alpha_np = c_a.cpu().numpy().astype(np.float32)
                 depth_np = c_ren[0, ..., -1].cpu().numpy().astype(np.float32)
                 depth_np = np.where(alpha_np > 0.25, depth_np, 200.0).astype(np.float32)
+
+                # Smooth causal Dual-State 30Hz blend (tau = 1/3, 2/3 for sub-frames; 1.0 on frame f)
+                if k_i in prev_state_cache:
+                    tau = float(k_i + 1) / float(n_tasks)
+                    prgb, pa_np, pd_np = prev_state_cache[k_i]
+                    c_rgb_f32 = np.clip((1.0 - tau) * prgb + tau * c_rgb_f32, 0.0, 1.0)
+                    alpha_np = (1.0 - tau) * pa_np + tau * alpha_np
+                    both_v = (pa_np > 0.25) & (depth_np < 195.0) & (pd_np < 195.0)
+                    depth_np = np.where(both_v, (1.0 - tau) * pd_np + tau * depth_np, depth_np).astype(np.float32)
+
+                c_rgb_u8 = (c_rgb_f32 * 255.0).astype(np.uint8)
                 chase_alphas_mean.append(float(alpha_np[int(0.45 * H_c) :, :].mean()))
 
                 dm_hi, dq_hi, ds_hi, do_hi, dsh_hi, _, _ = assemble_gaussians_from_pack(
@@ -1790,7 +1831,7 @@ def run_causal_online_4dgs_scene(
                     d_ren, d_alp, _ = rasterization(
                         means=dm_hi, quats=dq_hi, scales=ds_hi, opacities=do_hi, colors=dsh_hi,
                         viewmats=w2c_ch, Ks=K_chase_t.unsqueeze(0), width=W_c, height=H_c,
-                        sh_degree=0, render_mode="RGB+ED", packed=True, rasterize_mode="antialiased",
+                        sh_degree=1, render_mode="RGB+ED", packed=True, rasterize_mode="antialiased",
                         near_plane=2.6, far_plane=250.0,
                     )
                     da = d_alp[0, ..., 0].cpu().numpy()
@@ -1810,7 +1851,7 @@ def run_causal_online_4dgs_scene(
 
     recon_time_sec = time.time() - t0_wall
     logger.info(
-        "Scene %s v12 finished in %.1fs | static=%d, dynamic=%d | front_psnr=%.2f dB, front_ssim=%.4f, ground_alpha=%.4f",
+        "Scene %s v13 finished in %.1fs | static=%d, dynamic=%d | front_psnr=%.2f dB, front_ssim=%.4f, ground_alpha=%.4f",
         scene_dir.name, recon_time_sec, static_gs.count, dynamic_gs.count,
         float(np.mean(front_psnrs)), float(np.mean(front_ssims)), float(np.mean(chase_alphas_mean)),
     )
@@ -1825,7 +1866,7 @@ def run_causal_online_4dgs_scene(
     dyn_depth_list = [x for x in chase_dyn_depth_frames if x is not None]
     ref_list = [x for x in ref_front_frames if x is not None]
 
-    # Strictly Causal Game-Engine 3D-Warped TAA (zero dynamic-actor ghosting, absorbs 10Hz pops & aliasing!)
+    # Strictly Causal Game-Engine 3D-Warped TAA (zero dynamic-actor ghosting, absorbs remaining pops & aliasing!)
     rgb_list = stabilize_chase_stream_causal_3d_taa(
         rgb_list=raw_pre_taa_list,
         depth_list=depth_list,
@@ -1833,10 +1874,10 @@ def run_causal_online_4dgs_scene(
         chase_c2w=chase_c2w,
         chase_w2c=chase_w2c,
         K_chase=K_chase,
-        max_blend=0.68,
-        var_gamma=2.0,
-        clamp_pad=0.045,
-        color_sigma=0.11,
+        max_blend=0.76,
+        var_gamma=3.2,
+        clamp_pad=0.12,
+        color_sigma=0.25,
     )
     for idx_f, rf_raw in enumerate(rgb_list):
         imageio.imwrite(output_dir / "chase_rgb" / f"{idx_f:03d}.png", rf_raw)
@@ -1880,10 +1921,23 @@ def run_causal_online_4dgs_scene(
             K_chase=K_chase,
             difix3d_root=difix3d_root,
             keyframe_stride=max(1, upsample_factor),
-            solid_difix_weight=0.22,
-            pre_warm_alpha=0.50,
-            post_ema_alpha=0.76,
+            solid_difix_weight=0.18,
+            pre_warm_alpha=0.55,
+            post_ema_alpha=0.80,
             device=device,
+        )
+        # Light final causal 3D-TAA pass to align Difix keyframe deltas seamlessly with 30fps geometry
+        refined_list = stabilize_chase_stream_causal_3d_taa(
+            rgb_list=refined_list,
+            depth_list=depth_list,
+            dyn_depth_list=dyn_depth_list,
+            chase_c2w=chase_c2w,
+            chase_w2c=chase_w2c,
+            K_chase=K_chase,
+            max_blend=0.45,
+            var_gamma=3.0,
+            clamp_pad=0.10,
+            color_sigma=0.22,
         )
         difix_time_sec = time.time() - t_df0
     else:
@@ -1915,7 +1969,7 @@ def run_causal_online_4dgs_scene(
     warp_err_masked = compute_warp_error(refined_list)
 
     metrics = {
-        "method": f"Causal-Online-4DGS v12 (30k-Step AbsGS + True Post-Step Age Lock + Sky LR Decay + Ground Completion + Causal 3D-TAA + 10Hz Keyframe Hybrid)",
+        "method": f"Causal-Online-4DGS v13 (30k-Step AbsGS + Anti-Needle + Ground Completion + Dual-State 30Hz Smooth Render + Causal 3D-TAA + 10Hz Keyframe Hybrid)",
         "difix_engine": difix_engine,
         "resolution": f"{chase_cfg.width}x{chase_cfg.height}",
         "scene": scene_dir.name,
@@ -1943,5 +1997,5 @@ def run_causal_online_4dgs_scene(
     }
     with open(output_dir / "metrics.json", "w") as f_m:
         json.dump(metrics, f_m, indent=2)
-    logger.info("Causal Online 4DGS v12 finished scene %s: %s", scene_dir.name, json.dumps(metrics))
+    logger.info("Causal Online 4DGS v13 finished scene %s: %s", scene_dir.name, json.dumps(metrics))
     return metrics
