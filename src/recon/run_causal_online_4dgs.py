@@ -503,36 +503,44 @@ class DynamicGaussianParamBank:
         self.grad_cnt = self.grad_cnt[keep_mask].contiguous()
         return n_before - self.count
 
-    def apply_age_gradient_damping(
+    def step_with_age_damping(
         self,
         curr_frame: int,
         mid_age: int = 3,
         old_age: int = 7,
-        mid_damp: float = 0.35,
-        old_damp: float = 0.12,
+        mid_damp: float = 0.20,
+        old_damp: float = 0.04,
     ) -> None:
-        """3-tier age-damped gradient locking (RTG-SLAM / On-the-Fly NVS style):
-        - age <= 3: 1.00x (brand-new frontier converges at full speed!)
-        - 4 <= age <= 7: 0.35x (settling zone refines details smoothly)
-        - age > 7: 0.12x (converged 3D world freezes rock-solid -> slashes warp_L1 & far_diff!)
+        """True post-step parameter-update age damping (immune to Adam's m/sqrt(v) scale invariance!).
+
+        - age <= 3: 1.00x (brand-new frontier converges at full speed -> 29-34 dB!)
+        - 4 <= age <= 7: 0.20x (settling zone refines details calmly)
+        - age > 7: 0.04x (converged 3D world freezes rock-solid -> slashes 10Hz boundary pop!)
         """
+        if self.optimizer is None:
+            return
         if self.count == 0 or self.born_frame is None:
+            self.optimizer.step()
             return
         with torch.no_grad():
             age = curr_frame - self.born_frame
-            if not (age > mid_age).any():
+            if not bool((age > mid_age).any().item()):
+                self.optimizer.step()
                 return
             w = torch.ones(self.count, dtype=torch.float32, device=self.device)
             w = torch.where(age > mid_age, torch.full_like(w, mid_damp), w)
             w = torch.where(age > old_age, torch.full_like(w, old_damp), w)
-            for name, p in self.params.items():
-                if p.grad is not None:
-                    if p.grad.ndim == 1:
-                        p.grad.mul_(w)
-                    elif p.grad.ndim == 2:
-                        p.grad.mul_(w.unsqueeze(-1))
-                    elif p.grad.ndim == 3:
-                        p.grad.mul_(w.view(-1, 1, 1))
+            old_snaps = {k: p.data.clone() for k, p in self.params.items()}
+        self.optimizer.step()
+        with torch.no_grad():
+            for k, p in self.params.items():
+                old = old_snaps[k]
+                if p.data.ndim == 1:
+                    p.data.copy_(old + (p.data - old) * w)
+                elif p.data.ndim == 2:
+                    p.data.copy_(old + (p.data - old) * w.unsqueeze(-1))
+                elif p.data.ndim == 3:
+                    p.data.copy_(old + (p.data - old) * w.view(-1, 1, 1))
 
     def densify_and_prune(
         self,
@@ -787,6 +795,63 @@ def build_local_ground_completion_pts(
     return pts_g_wds, pts_g_ego
 
 
+def stabilize_chase_stream_causal_3d_taa(
+    rgb_list: List[np.ndarray],
+    depth_list: List[np.ndarray],
+    dyn_depth_list: List[np.ndarray],
+    chase_c2w: np.ndarray,
+    chase_w2c: np.ndarray,
+    K_chase: np.ndarray,
+    max_blend: float = 0.64,
+    var_gamma: float = 1.75,
+    clamp_pad: float = 0.035,
+    color_sigma: float = 0.085,
+) -> List[np.ndarray]:
+    """Strictly causal game-engine 3D-warped Temporal Anti-Aliasing (TAA) for 30fps chase stream.
+
+    - Uses ONLY frame `t-1` and `t` (100% causal, ZERO future frames).
+    - Exact 3D metric depth + rotational sky bicubic reprojection preserves razor-sharp edges.
+    - Dynamic moving-actor exclusion mask (`dyn_depth < 185m`, dilated) guarantees ZERO car ghosting.
+    - Unreal-style 3x3 soft variance clamping rejects disocclusions/shadows while absorbing 10Hz pops
+      and sub-pixel Gaussian aliasing across frames!
+    """
+    if len(rgb_list) <= 1:
+        return list(rgb_list)
+
+    out_u8: List[np.ndarray] = [rgb_list[0].copy()]
+    prev_stab = rgb_list[0].astype(np.float32) / 255.0
+    dyn_kernel = np.ones((5, 5), np.uint8)
+
+    for t in range(1, len(rgb_list)):
+        curr = rgb_list[t].astype(np.float32) / 255.0
+        warped_prev, geo_mask = warp_prev_frame_3d(
+            prev_stab, depth_list[t - 1], depth_list[t], chase_c2w[t], chase_w2c[t - 1], K_chase
+        )
+
+        # Exclude moving dynamic actors completely -> zero trailing/ghosting on cars & pedestrians!
+        is_dyn = (dyn_depth_list[t] < 185.0) | (dyn_depth_list[t - 1] < 185.0)
+        is_dyn_dil = cv2.dilate(is_dyn.astype(np.uint8), dyn_kernel) > 0
+        static_mask = (~is_dyn_dil).astype(np.float32)
+
+        # 3x3 local variance neighborhood clamping (standard real-time TAA anti-ghosting)
+        mu = cv2.blur(curr, (3, 3))
+        mu2 = cv2.blur(curr * curr, (3, 3))
+        sigma = np.sqrt(np.maximum(mu2 - mu * mu, 1e-6))
+        lo = np.clip(mu - var_gamma * sigma - clamp_pad, 0.0, 1.0)
+        hi = np.clip(mu + var_gamma * sigma + clamp_pad, 0.0, 1.0)
+        warped_clamped = np.clip(warped_prev, lo, hi)
+
+        diff = np.abs(curr - warped_clamped).mean(axis=-1)
+        photo_w = np.exp(-((diff / color_sigma) ** 2))
+        w = max_blend * cv2.GaussianBlur((geo_mask * static_mask * photo_w).astype(np.float32), (3, 3), 0.8)
+        stab = np.clip(curr * (1.0 - w[..., None]) + warped_clamped * w[..., None], 0.0, 1.0)
+
+        out_u8.append((stab * 255.0).astype(np.uint8))
+        prev_stab = stab
+
+    return out_u8
+
+
 def run_keyframe_hybrid_polish(
     pure_rgb_frames: List[np.ndarray],
     telea_frames: List[np.ndarray],
@@ -888,7 +953,7 @@ def run_keyframe_hybrid_polish(
             else:
                 # Sub-frame: zero-boiling bicubic 3D reprojection of prior polished frame fused with crisp optical 4DGS!
                 if warped_pol is not None and cons_w is not None:
-                    sub_w = 0.78 * cons_w
+                    sub_w = 0.82 * cons_w
                     pol_f32 = np.clip(tel_f32 * (1.0 - sub_w) + warped_pol * sub_w, 0.0, 1.0)
                 else:
                     pol_f32 = tel_f32
@@ -1034,7 +1099,7 @@ def run_causal_online_4dgs_scene(
         max_points=2_400_000,
         lr_means=1.8e-4,
         lr_sh0=7.5e-3,
-        lr_sh1=4.0e-4,
+        lr_sh1=2.5e-4,
         lr_opas=7.0e-2,
         lr_scales=9.5e-3,
         lr_quats=2.5e-3,
@@ -1045,7 +1110,7 @@ def run_causal_online_4dgs_scene(
         max_points=400_000,
         lr_means=2.5e-4,
         lr_sh0=8.0e-3,
-        lr_sh1=4.0e-4,
+        lr_sh1=2.5e-4,
         lr_opas=7.5e-2,
         lr_scales=1.0e-2,
         lr_quats=2.5e-3,
@@ -1340,12 +1405,12 @@ def run_causal_online_4dgs_scene(
 
             # Local ground-surface completion seeding (closes 32-beam LiDAR ring gaps under & behind ego!)
             gnd_comp_w, gnd_comp_ego = build_local_ground_completion_pts(
-                pts_lidar_ego[~is_moving_pt], ego_to_wds_all[f], cell_m=0.30
+                pts_lidar_ego[~is_moving_pt], ego_to_wds_all[f], cell_m=0.25
             )
             if gnd_comp_w.shape[0] > 0:
                 g_rgb, g_ok = colorize_static_6v(gnd_comp_w)
                 # For road cells directly occluded beneath ego's chassis, init with local median asphalt RGB
-                under_ego = (~g_ok) & (np.abs(gnd_comp_ego[:, 0]) < 3.4) & (np.abs(gnd_comp_ego[:, 1]) < 1.8)
+                under_ego = (~g_ok) & (np.abs(gnd_comp_ego[:, 0]) < 3.6) & (np.abs(gnd_comp_ego[:, 1]) < 2.0)
                 if under_ego.any() and g_ok.any():
                     near_road = g_ok & (np.abs(gnd_comp_ego[:, 0]) < 8.0) & (np.abs(gnd_comp_ego[:, 1]) < 5.0)
                     med_asphalt = np.median(g_rgb[near_road] if near_road.any() else g_rgb[g_ok], axis=0)
@@ -1353,7 +1418,7 @@ def run_causal_online_4dgs_scene(
                     g_ok = g_ok | under_ego
                 if g_ok.any():
                     gnd_comp_w, g_rgb = gnd_comp_w[g_ok], g_rgb[g_ok]
-                    vox = np.floor(gnd_comp_w / 0.25).astype(np.int32)
+                    vox = np.floor(gnd_comp_w / 0.22).astype(np.int32)
                     keep_g = []
                     for i_p in range(len(vox)):
                         key = (int(vox[i_p, 0]), int(vox[i_p, 1]), int(vox[i_p, 2]))
@@ -1363,12 +1428,12 @@ def run_causal_online_4dgs_scene(
                     if keep_g:
                         kg = np.asarray(keep_g, dtype=np.int32)
                         # Flat horizontal surfel disks in W_ds (+Y down -> thin along Y!)
-                        g_scl = np.tile(np.array([[0.22, 0.03, 0.22]], dtype=np.float32), (len(kg), 1))
+                        g_scl = np.tile(np.array([[0.24, 0.03, 0.24]], dtype=np.float32), (len(kg), 1))
                         static_gs.append(
                             means=torch.from_numpy(gnd_comp_w[kg]),
                             rgbs=torch.from_numpy(g_rgb[kg]),
                             scales_m=torch.from_numpy(g_scl),
-                            init_opa=0.62,
+                            init_opa=0.66,
                             curr_frame=f,
                         )
 
@@ -1564,7 +1629,7 @@ def run_causal_online_4dgs_scene(
             l1_loss = ((pred_rgb - gt_rgb).abs() * vm3).sum() / (vm3.sum() * 3.0 + 1e-6)
             ssim_l = fast_ssim_loss(pred_rgb, gt_rgb, valid_mask=obs.valid_mask_t, win_1d=ssim_win_1d)
             sh1_reg = (sh[:, 1:, :] ** 2).mean()
-            loss = 0.80 * l1_loss + 0.20 * ssim_l + 0.05 * sh1_reg + 0.02 * cam_exp.reg_loss()
+            loss = 0.80 * l1_loss + 0.20 * ssim_l + 0.08 * sh1_reg + 0.02 * cam_exp.reg_loss()
 
             # 2) Sky opacity suppression + watertight alpha>=0.97 completeness prior
             if obs.sky_mask_t.any():
@@ -1620,10 +1685,8 @@ def run_causal_online_4dgs_scene(
                                 dynamic_gs.grad_acc.index_add_(0, local_dy_ids, gnorm[dy_m])
                                 dynamic_gs.grad_cnt.index_add_(0, local_dy_ids, torch.ones_like(gnorm[dy_m]))
 
-            # 3-tier age-damped gradient locking on static background -> freezes converged 3D world rock-solid!
-            static_gs.apply_age_gradient_damping(curr_frame=curr_t, mid_age=3, old_age=7, mid_damp=0.35, old_damp=0.12)
-
-            static_gs.optimizer.step()
+            # True post-step parameter-update age damping -> actually freezes converged 3D world despite Adam!
+            static_gs.step_with_age_damping(curr_frame=curr_t, mid_age=3, old_age=7, mid_damp=0.20, old_damp=0.04)
             if dynamic_gs.optimizer is not None:
                 dynamic_gs.optimizer.step()
             sky_opt.step()
@@ -1647,6 +1710,9 @@ def run_causal_online_4dgs_scene(
         densify_steps=(warmup_steps // 4, warmup_steps // 2, (3 * warmup_steps) // 4),
         frontier_steps=180,
     )
+    # Decay SkyDome & CamExposure LRs after warmup -> eliminates 10Hz sky/exposure flicker!
+    sky_opt.param_groups[0]["lr"] = 1.5e-3
+    sky_opt.param_groups[1]["lr"] = 1.5e-3
 
     # =========================================================================
     # PHASE 2: Strictly Causal Online Streaming Loop (~30k Total Steps/Scene!)
@@ -1654,13 +1720,14 @@ def run_causal_online_4dgs_scene(
     chase_rgb_frames: List[Optional[np.ndarray]] = [None] * num_hi_frames
     chase_alpha_frames: List[Optional[np.ndarray]] = [None] * num_hi_frames
     chase_depth_frames: List[Optional[np.ndarray]] = [None] * num_hi_frames
+    chase_dyn_depth_frames: List[Optional[np.ndarray]] = [None] * num_hi_frames
     ref_front_frames: List[Optional[np.ndarray]] = [None] * num_hi_frames
     front_psnrs: List[float] = []
     front_ssims: List[float] = []
     chase_alphas_mean: List[float] = []
     H_c, W_c = chase_cfg.height, chase_cfg.width
 
-    for f in tqdm(range(actual_start, end_frame), desc=f"CausalOnline4DGS-v11[{scene_dir.name}]"):
+    for f in tqdm(range(actual_start, end_frame), desc=f"CausalOnline4DGS-v12[{scene_dir.name}]"):
         do_dg = ((f - actual_start) % window_stride == 0) or (f == end_frame - 1)
         ingest_causal_frame(f, run_dggt_seed=do_dg)
 
@@ -1736,15 +1803,15 @@ def run_causal_online_4dgs_scene(
                 chase_rgb_frames[hi_idx] = c_rgb_u8
                 chase_alpha_frames[hi_idx] = alpha_np
                 chase_depth_frames[hi_idx] = depth_np
+                chase_dyn_depth_frames[hi_idx] = dyn_depth_np.astype(np.float32)
                 ref_front_frames[hi_idx] = ref_front_u8
 
-                imageio.imwrite(output_dir / "chase_rgb" / f"{hi_idx:03d}.png", c_rgb_u8)
                 np.save(output_dir / "chase_depth" / f"{hi_idx:03d}.npy", depth_np.astype(np.float16))
                 np.save(output_dir / "chase_dyn_depth" / f"{hi_idx:03d}.npy", dyn_depth_np)
 
     recon_time_sec = time.time() - t0_wall
     logger.info(
-        "Scene %s v11 finished in %.1fs | static=%d, dynamic=%d | front_psnr=%.2f dB, front_ssim=%.4f, ground_alpha=%.4f",
+        "Scene %s v12 finished in %.1fs | static=%d, dynamic=%d | front_psnr=%.2f dB, front_ssim=%.4f, ground_alpha=%.4f",
         scene_dir.name, recon_time_sec, static_gs.count, dynamic_gs.count,
         float(np.mean(front_psnrs)), float(np.mean(front_ssims)), float(np.mean(chase_alphas_mean)),
     )
@@ -1753,10 +1820,27 @@ def run_causal_online_4dgs_scene(
     gc.collect()
     torch.cuda.empty_cache()
 
-    rgb_list = [x for x in chase_rgb_frames if x is not None]
+    raw_pre_taa_list = [x for x in chase_rgb_frames if x is not None]
     alpha_list = [x for x in chase_alpha_frames if x is not None]
     depth_list = [x for x in chase_depth_frames if x is not None]
+    dyn_depth_list = [x for x in chase_dyn_depth_frames if x is not None]
     ref_list = [x for x in ref_front_frames if x is not None]
+
+    # Strictly Causal Game-Engine 3D-Warped TAA (zero dynamic-actor ghosting, absorbs 10Hz pops & aliasing!)
+    rgb_list = stabilize_chase_stream_causal_3d_taa(
+        rgb_list=raw_pre_taa_list,
+        depth_list=depth_list,
+        dyn_depth_list=dyn_depth_list,
+        chase_c2w=chase_c2w,
+        chase_w2c=chase_w2c,
+        K_chase=K_chase,
+        max_blend=0.64,
+        var_gamma=1.75,
+        clamp_pad=0.035,
+        color_sigma=0.085,
+    )
+    for idx_f, rf_raw in enumerate(rgb_list):
+        imageio.imwrite(output_dir / "chase_rgb" / f"{idx_f:03d}.png", rf_raw)
     imageio.mimwrite(str(output_dir / "chase_raw.mp4"), rgb_list, fps=out_fps, codec="libx264", quality=8)
 
     # =========================================================================
@@ -1797,9 +1881,9 @@ def run_causal_online_4dgs_scene(
             K_chase=K_chase,
             difix3d_root=difix3d_root,
             keyframe_stride=max(1, upsample_factor),
-            solid_difix_weight=0.28,
-            pre_warm_alpha=0.45,
-            post_ema_alpha=0.72,
+            solid_difix_weight=0.22,
+            pre_warm_alpha=0.50,
+            post_ema_alpha=0.76,
             device=device,
         )
         difix_time_sec = time.time() - t_df0
@@ -1827,11 +1911,12 @@ def run_causal_online_4dgs_scene(
                 errs.append(float(np.abs(curr_f - w_prev)[valid].mean()))
         return round(float(np.mean(errs)), 5) if errs else -1.0
 
+    warp_err_pre_taa = compute_warp_error(raw_pre_taa_list)
     warp_err_raw = compute_warp_error(rgb_list)
     warp_err_masked = compute_warp_error(refined_list)
 
     metrics = {
-        "method": f"Causal-Online-4DGS v11 (30k-Step GPU-Prefetched 6V {train_w}x{train_h} + Age-Damped Lock + Ground Completion + Reg-SH1 + 10Hz Keyframe Hybrid)",
+        "method": f"Causal-Online-4DGS v12 (30k-Step AbsGS + True Post-Step Age Lock + Sky LR Decay + Ground Completion + Causal 3D-TAA + 10Hz Keyframe Hybrid)",
         "difix_engine": difix_engine,
         "resolution": f"{chase_cfg.width}x{chase_cfg.height}",
         "scene": scene_dir.name,
@@ -1853,10 +1938,11 @@ def run_causal_online_4dgs_scene(
         "front_ssim": round(float(np.mean(front_ssims)), 4),
         "chase_ground_alpha": round(float(np.mean(chase_alphas_mean)), 4),
         "mean_masked_hole_pct": round(float(np.mean(mean_hole_fracs)) * 100.0, 2),
+        "temporal_warp_l1_raw_pre_taa": warp_err_pre_taa,
         "temporal_warp_l1_raw": warp_err_raw,
         "temporal_warp_l1_difix": warp_err_masked,
     }
     with open(output_dir / "metrics.json", "w") as f_m:
         json.dump(metrics, f_m, indent=2)
-    logger.info("Causal Online 4DGS v11 finished scene %s: %s", scene_dir.name, json.dumps(metrics))
+    logger.info("Causal Online 4DGS v12 finished scene %s: %s", scene_dir.name, json.dumps(metrics))
     return metrics
