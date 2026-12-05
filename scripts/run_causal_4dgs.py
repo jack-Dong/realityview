@@ -97,7 +97,7 @@ def build_causal_4dgs_showcase(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run Plan A (v8): Causal Online Sliding-Window 4DGS.")
+    parser = argparse.ArgumentParser(description="Run Plan A (v11): 30k-Step GPU-Prefetched Causal Online 4DGS.")
     parser.add_argument("--work_dir", type=Path, default=Path("/content/realityview"))
     parser.add_argument("--scenes", type=int, nargs="+", default=[0, 1, 5])
     parser.add_argument("--window_size", type=int, default=6)
@@ -107,10 +107,12 @@ def main() -> None:
     parser.add_argument("--warmup_frames", type=int, default=25)
     parser.add_argument("--train_w", type=int, default=960)
     parser.add_argument("--train_h", type=int, default=540)
-    parser.add_argument("--obs_window_frames", type=int, default=22)
-    parser.add_argument("--warmup_steps", type=int, default=1000)
-    parser.add_argument("--stream_steps", type=int, default=300)
+    parser.add_argument("--obs_window_frames", type=int, default=20)
+    parser.add_argument("--warmup_steps", type=int, default=2000)
+    parser.add_argument("--stream_steps", type=int, default=650)
+    parser.add_argument("--mid_steps", type=int, default=240)
     parser.add_argument("--upsample_factor", type=int, default=3)
+    parser.add_argument("--version_tag", type=str, default="v11")
     parser.add_argument("--skip_prepare", action="store_true")
     parser.add_argument("--no_masked_difix", action="store_true")
     args = parser.parse_args()
@@ -123,8 +125,9 @@ def main() -> None:
     difix3d_root = w / "third_party" / "difix3d"
     ds_root = w / "third_party" / "drivestudio"
     pretrained_dir = w / "pretrained"
-    out_v8_root = w / "outputs" / "causal_4dgs_v8"
-    showcase_dir = w / "outputs" / "causal_4dgs_showcase"
+    vtag = args.version_tag
+    out_v8_root = w / "outputs" / f"causal_4dgs_{vtag}"
+    showcase_dir = w / "outputs" / f"causal_4dgs_{vtag}_showcase"
 
     if not args.skip_prepare:
         import torch
@@ -168,28 +171,29 @@ def main() -> None:
             obs_window_frames=args.obs_window_frames,
             warmup_steps=args.warmup_steps,
             stream_steps=args.stream_steps,
+            mid_steps=args.mid_steps,
             upsample_factor=args.upsample_factor,
             chase_cfg=chase_cfg,
         )
         all_metrics.append(m)
 
-        # Overlay 1: 100% Pure Optical Causal Online 4DGS (sh0 + CamExposure + Lower-Hemi Asphalt Lock)
+        # Overlay 1: 100% Pure Optical Causal Online 4DGS (AbsGS + 30k-Step + Age-Damped Lock + Ground Completion)
         compose_reality_view(
             scene_dir=scene_dir,
             recon_dir=v8_dir,
             rgb_subdir="chase_rgb",
-            method_label=f"Causal Online 4DGS v10 (Pure Optical {m['output_fps']}fps 720p)",
+            method_label=f"Causal Online 4DGS {vtag} (Pure Optical {m['output_fps']}fps 720p)",
             start_frame=m["start_frame"],
             max_frames=m["num_frames"],
             upsample_factor=m["upsample_factor"],
             chase_cfg=chase_cfg,
         )
-        # Overlay 2: Hybrid Temporally-Locked Causal Online 4DGS + Difix-Ref
+        # Overlay 2: 10Hz Keyframe-Anchored Hybrid Causal Online 4DGS + Difix-Ref
         compose_reality_view(
             scene_dir=scene_dir,
             recon_dir=v8_dir,
             rgb_subdir="chase_difix_rgb",
-            method_label=f"Causal Online 4DGS v10 + Hybrid Difix-Ref ({m['output_fps']}fps 720p)",
+            method_label=f"Causal Online 4DGS {vtag} + 10Hz Keyframe Hybrid ({m['output_fps']}fps 720p)",
             start_frame=m["start_frame"],
             max_frames=m["num_frames"],
             upsample_factor=m["upsample_factor"],
@@ -209,9 +213,10 @@ def main() -> None:
         )
 
     showcase_dir.mkdir(parents=True, exist_ok=True)
-    with open(showcase_dir / "causal_4dgs_v8_metrics.json", "w") as f:
+    metrics_p = showcase_dir / f"causal_4dgs_{vtag}_metrics.json"
+    with open(metrics_p, "w") as f:
         json.dump(all_metrics, f, indent=2)
-    logger.info("PLAN A CAUSAL ONLINE 4DGS v8 COMPLETED! Metrics -> %s", showcase_dir / "causal_4dgs_v8_metrics.json")
+    logger.info("PLAN A CAUSAL ONLINE 4DGS %s COMPLETED! Metrics -> %s", vtag, metrics_p)
 
 
 if __name__ == "__main__":
