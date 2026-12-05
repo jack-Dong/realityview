@@ -530,11 +530,11 @@ class DynamicGaussianParamBank:
             w = torch.ones(self.count, dtype=torch.float32, device=self.device)
             w = torch.where(age > mid_age, torch.full_like(w, mid_damp), w)
             w = torch.where(age > old_age, torch.full_like(w, old_damp), w)
-            old_snaps = {k: p.data.clone() for k, p in self.params.items()}
+            old_snaps = {k: p.data.clone() for k, p in self.params.items() if p.grad is not None}
         self.optimizer.step()
         with torch.no_grad():
-            for k, p in self.params.items():
-                old = old_snaps[k]
+            for k, old in old_snaps.items():
+                p = self.params[k]
                 if p.data.ndim == 1:
                     p.data.copy_(old + (p.data - old) * w)
                 elif p.data.ndim == 2:
@@ -606,9 +606,9 @@ class DynamicGaussianParamBank:
     def get_render_tensors(self) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         means = self.params["means"]
         quats = F.normalize(self.params["quats"], dim=-1)
-        scales = torch.exp(self.params["scales"]).clamp(0.006, 1.6)
+        scales = torch.exp(self.params["scales"]).clamp(0.006, 1.4)
         opas = torch.sigmoid(self.params["opas"])
-        sh = torch.cat([self.params["sh0"], self.params["sh1"]], dim=1)  # [N, 4, 3] regularized SH=1!
+        sh = self.params["sh0"]  # [N, 1, 3] pure Lambertian sh0 -> ZERO elevated-view purple/white flecks!
         return means, quats, scales, opas, sh
 
 
@@ -1187,7 +1187,7 @@ def run_causal_online_4dgs_scene(
 
         if not parts:
             z0 = torch.empty((0,), device=device)
-            return z0.view(0, 3), z0.view(0, 4), z0.view(0, 3), z0, z0.view(0, 4, 3), 0, None
+            return z0.view(0, 3), z0.view(0, 4), z0.view(0, 3), z0, z0.view(0, 1, 3), 0, None
         if len(parts) == 1:
             return (*parts[0], n_static, vis_dyn_idx)
         cat = tuple(torch.cat([p[i] for p in parts], dim=0) for i in range(5))
@@ -1459,7 +1459,7 @@ def run_causal_online_4dgs_scene(
                             means=sm, quats=sq, scales=ss, opacities=so, colors=ssh,
                             viewmats=torch.from_numpy(w2c).to(device).unsqueeze(0),
                             Ks=torch.from_numpy(K_dg).to(device).unsqueeze(0),
-                            width=W_dggt, height=H_dggt, sh_degree=1, render_mode="RGB+ED",
+                            width=W_dggt, height=H_dggt, sh_degree=0, render_mode="RGB+ED",
                             packed=True, rasterize_mode="antialiased",
                         )
                         cur_alpha = a_cur[0, ..., 0].cpu().numpy()
@@ -1604,7 +1604,7 @@ def run_causal_online_4dgs_scene(
                 Ks=obs.K_t,
                 width=train_w,
                 height=train_h,
-                sh_degree=1,
+                sh_degree=0,
                 render_mode="RGB+ED",
                 packed=True,
                 absgrad=True,
@@ -1624,12 +1624,11 @@ def run_causal_online_4dgs_scene(
             pred_rgb = cam_exp.apply(pred_base, obs.cam_id)
             gt_rgb = obs.rgb_u8_t.float() * (1.0 / 255.0)
 
-            # 1) Photometric L1 + SSIM + strongly regularized SH1 (real sheen, ZERO elevated confetti!)
+            # 1) Photometric L1 + SSIM + per-camera exposure calibration (pure Lambertian sh0 -> zero elevated flecks!)
             vm3 = obs.valid_mask_t.unsqueeze(-1).float()
             l1_loss = ((pred_rgb - gt_rgb).abs() * vm3).sum() / (vm3.sum() * 3.0 + 1e-6)
             ssim_l = fast_ssim_loss(pred_rgb, gt_rgb, valid_mask=obs.valid_mask_t, win_1d=ssim_win_1d)
-            sh1_reg = (sh[:, 1:, :] ** 2).mean()
-            loss = 0.80 * l1_loss + 0.20 * ssim_l + 0.08 * sh1_reg + 0.02 * cam_exp.reg_loss()
+            loss = 0.80 * l1_loss + 0.20 * ssim_l + 0.02 * cam_exp.reg_loss()
 
             # 2) Sky opacity suppression + watertight alpha>=0.97 completeness prior
             if obs.sky_mask_t.any():
@@ -1638,7 +1637,7 @@ def run_causal_online_4dgs_scene(
                 loss = loss + 0.25 * l_sky_alpha + 0.15 * l_sky_rgb
             non_sky_valid = (~obs.sky_mask_t) & obs.valid_mask_t
             if non_sky_valid.any():
-                loss = loss + 0.14 * F.relu(0.97 - alpha[non_sky_valid]).mean()
+                loss = loss + 0.15 * F.relu(0.97 - alpha[non_sky_valid]).mean()
             loss = loss + 0.005 * sky_dome.tv_loss()
 
             # 3) Exact ±2cm metric LiDAR Huber depth supervision
@@ -1649,15 +1648,15 @@ def run_causal_online_4dgs_scene(
                 w_l = (0.40 + 0.60 * a_pred_l.detach()) / (1.0 + 0.025 * obs.lidar_z_t)
                 loss = loss + 0.35 * (d_err * w_l).mean()
 
-            # 4) Distance-adaptive anti-blob + 2DGS-style flat-surfel regularization
+            # 4) Distance-adaptive anti-blob + anti-needle aspect-ratio cap (eliminates spiky viewing-ray needles!)
             max_s = scales.max(dim=-1).values
             min_s = scales.min(dim=-1).values
             dist_g = torch.norm(means.detach() - ego_pos_t.view(1, 3), dim=-1)
-            max_allowed = (0.0090 * dist_g).clamp(0.08, 0.45)
+            max_allowed = (0.0085 * dist_g).clamp(0.075, 0.40)
             l_scale = F.relu(max_s - max_allowed).mean()
-            l_surfel = min_s.mean()
+            l_aspect = F.relu(max_s / min_s.clamp(min=0.008) - 6.0).mean()
             l_opa_bin = (alpha * (1.0 - alpha)).mean()
-            loss = loss + 0.06 * l_scale + 0.015 * l_surfel + 0.002 * l_opa_bin
+            loss = loss + 0.07 * l_scale + 0.015 * l_aspect + 0.002 * l_opa_bin
 
             loss.backward()
 
@@ -1753,7 +1752,7 @@ def run_causal_online_4dgs_scene(
             r_f0, a_f0, _ = rasterization(
                 means=means, quats=quats, scales=scales, opacities=opas, colors=sh,
                 viewmats=obs_f0.w2c_t, Ks=obs_f0.K_t, width=train_w, height=train_h,
-                sh_degree=1, render_mode="RGB+ED", packed=True, rasterize_mode="antialiased",
+                sh_degree=0, render_mode="RGB+ED", packed=True, rasterize_mode="antialiased",
             )
             sky_f0 = sky_dome.sample_precomputed(obs_f0.sky_grid_fp16, obs_f0.sky_below_fp16)
             pred_f0 = (r_f0[0, ..., :3] + (1.0 - a_f0[0, ..., 0:1]) * sky_f0).clamp(0.0, 1.0).cpu().numpy()
@@ -1771,7 +1770,7 @@ def run_causal_online_4dgs_scene(
                 c_ren, c_alp, _ = rasterization(
                     means=m_hi, quats=q_hi, scales=s_hi, opacities=o_hi, colors=sh_hi,
                     viewmats=w2c_ch, Ks=K_chase_t.unsqueeze(0), width=W_c, height=H_c,
-                    sh_degree=1, render_mode="RGB+ED", packed=True, rasterize_mode="antialiased",
+                    sh_degree=0, render_mode="RGB+ED", packed=True, rasterize_mode="antialiased",
                     near_plane=2.6, far_plane=250.0,
                 )
                 sky_ch = sky_dome(c2w_ch, K_chase_t, H_c, W_c)
@@ -1791,7 +1790,7 @@ def run_causal_online_4dgs_scene(
                     d_ren, d_alp, _ = rasterization(
                         means=dm_hi, quats=dq_hi, scales=ds_hi, opacities=do_hi, colors=dsh_hi,
                         viewmats=w2c_ch, Ks=K_chase_t.unsqueeze(0), width=W_c, height=H_c,
-                        sh_degree=1, render_mode="RGB+ED", packed=True, rasterize_mode="antialiased",
+                        sh_degree=0, render_mode="RGB+ED", packed=True, rasterize_mode="antialiased",
                         near_plane=2.6, far_plane=250.0,
                     )
                     da = d_alp[0, ..., 0].cpu().numpy()
@@ -1834,10 +1833,10 @@ def run_causal_online_4dgs_scene(
         chase_c2w=chase_c2w,
         chase_w2c=chase_w2c,
         K_chase=K_chase,
-        max_blend=0.64,
-        var_gamma=1.75,
-        clamp_pad=0.035,
-        color_sigma=0.085,
+        max_blend=0.68,
+        var_gamma=2.0,
+        clamp_pad=0.045,
+        color_sigma=0.11,
     )
     for idx_f, rf_raw in enumerate(rgb_list):
         imageio.imwrite(output_dir / "chase_rgb" / f"{idx_f:03d}.png", rf_raw)
