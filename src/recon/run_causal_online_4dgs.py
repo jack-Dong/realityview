@@ -1394,7 +1394,8 @@ def run_causal_online_4dgs_scene(
                             means=sm, quats=sq, scales=ss, opacities=so, colors=ssh,
                             viewmats=torch.from_numpy(w2c).to(device).unsqueeze(0),
                             Ks=torch.from_numpy(K_dg).to(device).unsqueeze(0),
-                            width=W_dggt, height=H_dggt, sh_degree=1, render_mode="RGB+ED", packed=True,
+                            width=W_dggt, height=H_dggt, sh_degree=1, render_mode="RGB+ED",
+                            packed=True, rasterize_mode="antialiased",
                         )
                         cur_alpha = a_cur[0, ..., 0].cpu().numpy()
                         cur_depth = r_cur[0, ..., -1].cpu().numpy()
@@ -1496,16 +1497,19 @@ def run_causal_online_4dgs_scene(
         ego_pos_t = torch.from_numpy(ego_to_wds_all[curr_t, :3, 3]).float().to(device)
         densify_set = set(densify_steps)
         frontier_start = max(0, num_steps - frontier_steps) if frontier_views else num_steps
+        used_absgrad = False
 
         for step in range(num_steps):
             if step in densify_set:
                 carve_static_floaters(curr_t)
+                st_thresh = 0.00036 if used_absgrad else 0.00018
+                dy_thresh = 0.00030 if used_absgrad else 0.00016
                 static_gs.densify_and_prune(
-                    curr_frame=curr_t, ego_pos_wds=ego_pos_t, radius_m=210.0, grad_thresh=0.00036, min_opa=0.030, max_add=55_000
+                    curr_frame=curr_t, ego_pos_wds=ego_pos_t, radius_m=210.0, grad_thresh=st_thresh, min_opa=0.030, max_add=55_000
                 )
                 if dynamic_gs.count > 0:
                     dynamic_gs.densify_and_prune(
-                        curr_frame=curr_t, ego_pos_wds=None, grad_thresh=0.00032, min_opa=0.030, max_add=14_000
+                        curr_frame=curr_t, ego_pos_wds=None, grad_thresh=dy_thresh, min_opa=0.030, max_add=14_000
                     )
 
             # Final `frontier_steps`: cycle systematically across all 6V of newest [f-1, f] (2x on f)!
@@ -1539,6 +1543,7 @@ def run_causal_online_4dgs_scene(
                 render_mode="RGB+ED",
                 packed=True,
                 absgrad=True,
+                rasterize_mode="antialiased",
                 near_plane=0.5,
                 far_plane=250.0,
             )
@@ -1593,7 +1598,9 @@ def run_causal_online_4dgs_scene(
 
             if "means2d" in r_meta:
                 raw_g2d = getattr(r_meta["means2d"], "absgrad", None)
-                if raw_g2d is None:
+                if raw_g2d is not None:
+                    used_absgrad = True
+                else:
                     raw_g2d = r_meta["means2d"].grad
                 if raw_g2d is not None:
                     with torch.no_grad():
@@ -1679,7 +1686,7 @@ def run_causal_online_4dgs_scene(
             r_f0, a_f0, _ = rasterization(
                 means=means, quats=quats, scales=scales, opacities=opas, colors=sh,
                 viewmats=obs_f0.w2c_t, Ks=obs_f0.K_t, width=train_w, height=train_h,
-                sh_degree=1, render_mode="RGB+ED", packed=True,
+                sh_degree=1, render_mode="RGB+ED", packed=True, rasterize_mode="antialiased",
             )
             sky_f0 = sky_dome.sample_precomputed(obs_f0.sky_grid_fp16, obs_f0.sky_below_fp16)
             pred_f0 = (r_f0[0, ..., :3] + (1.0 - a_f0[0, ..., 0:1]) * sky_f0).clamp(0.0, 1.0).cpu().numpy()
@@ -1697,7 +1704,8 @@ def run_causal_online_4dgs_scene(
                 c_ren, c_alp, _ = rasterization(
                     means=m_hi, quats=q_hi, scales=s_hi, opacities=o_hi, colors=sh_hi,
                     viewmats=w2c_ch, Ks=K_chase_t.unsqueeze(0), width=W_c, height=H_c,
-                    sh_degree=1, render_mode="RGB+ED", packed=True, near_plane=2.6, far_plane=250.0,
+                    sh_degree=1, render_mode="RGB+ED", packed=True, rasterize_mode="antialiased",
+                    near_plane=2.6, far_plane=250.0,
                 )
                 sky_ch = sky_dome(c2w_ch, K_chase_t, H_c, W_c)
                 c_a = c_alp[0, ..., 0]
@@ -1716,7 +1724,8 @@ def run_causal_online_4dgs_scene(
                     d_ren, d_alp, _ = rasterization(
                         means=dm_hi, quats=dq_hi, scales=ds_hi, opacities=do_hi, colors=dsh_hi,
                         viewmats=w2c_ch, Ks=K_chase_t.unsqueeze(0), width=W_c, height=H_c,
-                        sh_degree=1, render_mode="RGB+ED", packed=True, near_plane=2.6, far_plane=250.0,
+                        sh_degree=1, render_mode="RGB+ED", packed=True, rasterize_mode="antialiased",
+                        near_plane=2.6, far_plane=250.0,
                     )
                     da = d_alp[0, ..., 0].cpu().numpy()
                     dd = d_ren[0, ..., -1].cpu().numpy()
@@ -1788,9 +1797,9 @@ def run_causal_online_4dgs_scene(
             K_chase=K_chase,
             difix3d_root=difix3d_root,
             keyframe_stride=max(1, upsample_factor),
-            solid_difix_weight=0.32,
-            pre_warm_alpha=0.42,
-            post_ema_alpha=0.65,
+            solid_difix_weight=0.28,
+            pre_warm_alpha=0.45,
+            post_ema_alpha=0.72,
             device=device,
         )
         difix_time_sec = time.time() - t_df0
