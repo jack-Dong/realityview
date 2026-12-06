@@ -269,22 +269,58 @@ def prepare_pandaset_scene(work_dir: Path, drivestudio_root: Path, scene_id: int
             subprocess.run(["git", "clone", "--depth", "1", "https://github.com/ziyc/pandaset-devkit.git", str(ps_dk)], check=True)
         subprocess.run([sys.executable, "-m", "pip", "install", "-q", "transforms3d", "pandas", "pyarrow"], check=True)
 
-        # Invoke PandaSetProcessor via `python -c` with pandaset-devkit/python FIRST on PYTHONPATH
-        # (running `python datasets/preprocess.py` puts `drivestudio/datasets/` on sys.path[0],
-        #  which shadows the real `pandaset` package with the namespace dir `datasets/pandaset/`!)
+        # Invoke PandaSetProcessor via `python -c` with pandaset-devkit/python FIRST on PYTHONPATH:
+        # 1) Avoids `drivestudio/datasets/pandaset/` namespace directory shadowing `pandaset`
+        # 2) Patches `_load_data_structure` to accept BOTH `.pkl.gz` (HuggingFace georghess/pandaset) and `.pkl`
+        # 3) Shims `np.math = math` (removed in NumPy 2.x) and legacy Pandas 1.x Int64Index pickles
+        # 4) Runs `p.convert_one(sid)` directly in-process (1 scene -> clean patch & full traceback)
         env = os.environ.copy()
         ps_py = str(ps_dk / "python")
         env["PYTHONPATH"] = f"{ps_py}:{drivestudio_root}"
-        code = (
-            "import pandaset; "
-            "from pandaset import DataSet, geometry; "
-            "print('PANDASET_PKG_OK:', pandaset.__file__); "
-            "from datasets.pandaset.pandaset_preprocess import PandaSetProcessor; "
-            f"p = PandaSetProcessor(load_dir={str(raw_dir)!r}, save_dir={str(proc_dir)!r}, "
-            "process_keys=['images', 'lidar', 'calib', 'pose', 'dynamic_masks', 'objects'], "
-            f"process_id_list=[{sid!r}], workers=4); "
-            "p.convert()"
-        )
+        code = f"""
+import glob, math, sys, types
+import numpy as np
+import pandas as pd
+
+if not hasattr(np, "math"):
+    np.math = math
+if "pandas.core.indexes.numeric" not in sys.modules:
+    m = types.ModuleType("pandas.core.indexes.numeric")
+    m.Int64Index = pd.Index
+    m.UInt64Index = pd.Index
+    m.Float64Index = pd.Index
+    m.NumericIndex = pd.Index
+    sys.modules["pandas.core.indexes.numeric"] = m
+
+import pandaset
+from pandaset import DataSet, geometry
+from pandaset.sensors import Sensor
+from pandaset.annotations import Annotation
+
+def _flex_load_data_structure(self):
+    ext = self._data_file_extension
+    files = sorted(glob.glob(f"{{self._directory}}/*.{{ext}}"))
+    if not files and ext == "pkl":
+        files = sorted(glob.glob(f"{{self._directory}}/*.pkl.gz"))
+    elif not files and ext == "pkl.gz":
+        files = sorted(glob.glob(f"{{self._directory}}/*.pkl"))
+    self._data_structure = files
+
+Sensor._load_data_structure = _flex_load_data_structure
+Annotation._load_data_structure = _flex_load_data_structure
+
+print("PANDASET_PKG_OK:", pandaset.__file__, flush=True)
+from datasets.pandaset.pandaset_preprocess import PandaSetProcessor
+p = PandaSetProcessor(
+    load_dir={str(raw_dir)!r},
+    save_dir={str(proc_dir)!r},
+    process_keys=["images", "lidar", "calib", "pose", "dynamic_masks", "objects"],
+    process_id_list=[{sid!r}],
+    workers=1,
+)
+p.convert_one({sid!r})
+print("PANDASET_PREPROCESS_OK:", {sid!r}, flush=True)
+"""
         logger.info("Running DriveStudio PandaSetProcessor for scene %s...", sid)
         subprocess.run([sys.executable, "-c", code], check=True, env=env, cwd=str(drivestudio_root))
 
