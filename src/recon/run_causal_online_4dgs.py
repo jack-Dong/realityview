@@ -1262,6 +1262,8 @@ def run_causal_online_4dgs_scene(
         mid_steps,
     )
 
+    dggt_offload = (device == "cuda") and (vram_gb < 22.0)
+    eff_window_size = min(window_size, 4) if dggt_offload else window_size
     dggt_model = VGGT()
     dggt_model.point_head = None
     dggt_model.semantic_head = None
@@ -1271,9 +1273,13 @@ def run_causal_online_4dgs_scene(
     dggt_model.load_state_dict(filtered, strict=False, assign=True)
     del state, filtered
     gc.collect()
-    dggt_model = dggt_model.to(device).eval()
+    dggt_model = dggt_model.eval()
+    if dggt_offload:
+        logger.info("Low-VRAM mode (%.1f GB): CPU-offloading DGGT between seed windows & capping window_size=%d", vram_gb, eff_window_size)
+    else:
+        dggt_model = dggt_model.to(device)
 
-    max_st_pts = 2_400_000 if vram_gb >= 36.0 else 1_600_000
+    max_st_pts = 2_400_000 if vram_gb >= 36.0 else (1_600_000 if vram_gb >= 22.0 else 1_100_000)
     static_gs = DynamicGaussianParamBank(
         max_points=max_st_pts,
         lr_means=1.8e-4,
@@ -1319,11 +1325,14 @@ def run_causal_online_4dgs_scene(
     def ensure_dggt_depth_for_window(f_end_inc: int) -> None:
         if (f_end_inc, 0) in dggt_depth_cache:
             return
-        f_start = max(warmup_start, f_end_inc - window_size + 1)
+        f_start = max(warmup_start, f_end_inc - eff_window_size + 1)
         fids = list(range(f_start, f_end_inc + 1))
         if len(fids) < 2:
             return
         img_paths = [scene_dir / "images" / f"{f:03d}_{c}.jpg" for f in fids for c in front_cams]
+        if dggt_offload:
+            torch.cuda.empty_cache()
+            dggt_model.to(device)
         imgs = load_resized_images(img_paths).to(device).unsqueeze(0)
         ts_t = torch.tensor([float(t_master_sec[f] - t_master_sec[fids[0]]) for f in fids], device=device)
         ts_t = ts_t / ts_t.max().clamp(min=1e-3)
@@ -1336,6 +1345,9 @@ def run_causal_online_4dgs_scene(
                 if (f, c) not in dggt_depth_cache:
                     dggt_depth_cache[(f, c)] = d_raw[li * len(front_cams) + vi]
         del preds, imgs
+        if dggt_offload:
+            dggt_model.to("cpu")
+            torch.cuda.empty_cache()
 
     def assemble_gaussians_from_pack(
         actor_pack: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]],
