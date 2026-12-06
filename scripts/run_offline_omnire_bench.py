@@ -435,7 +435,9 @@ def run_offline_omnire_scene(
     cfg.trainer.gaussian_ctrl_general_cfg.stop_split_at = int(num_iters * 0.65)
     cfg.model.RigidNodes.ctrl.stop_split_at = int(num_iters * 0.70)
     cfg.model.DeformableNodes.ctrl.stop_split_at = int(num_iters * 0.70)
-    cfg.model.Background.init.from_lidar.num_samples = 800_000 if downscale == 1 else 500_000
+    cfg.model.Background.init.from_lidar.num_samples = (
+        800_000 if downscale == 1 else (350_000 if dataset_name == "nuscenes" else 500_000)
+    )
     cfg.log_dir = str(output_dir / "train_logs")
     os.makedirs(cfg.log_dir, exist_ok=True)
 
