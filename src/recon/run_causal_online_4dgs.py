@@ -1792,7 +1792,7 @@ def run_causal_online_4dgs_scene(
     chase_alphas_mean: List[float] = []
     H_c, W_c = chase_cfg.height, chase_cfg.width
 
-    for f in tqdm(range(actual_start, end_frame), desc=f"CausalOnline4DGS-v14[{scene_dir.name}]"):
+    for f in tqdm(range(actual_start, end_frame), desc=f"CausalOnline4DGS-v15[{scene_dir.name}]"):
         hi_tasks = frame_to_hi_tasks.get(f, [])
         n_tasks = len(hi_tasks)
 
@@ -1916,7 +1916,7 @@ def run_causal_online_4dgs_scene(
 
     recon_time_sec = time.time() - t0_wall
     logger.info(
-        "Scene %s v14 finished in %.1fs | static=%d, dynamic=%d | front_psnr=%.2f dB, front_ssim=%.4f, ground_alpha=%.4f",
+        "Scene %s v15 finished in %.1fs | static=%d, dynamic=%d | front_psnr=%.2f dB, front_ssim=%.4f, ground_alpha=%.4f",
         scene_dir.name, recon_time_sec, static_gs.count, dynamic_gs.count,
         float(np.mean(front_psnrs)), float(np.mean(front_ssims)), float(np.mean(chase_alphas_mean)),
     )
@@ -1939,14 +1939,14 @@ def run_causal_online_4dgs_scene(
         chase_c2w=chase_c2w,
         chase_w2c=chase_w2c,
         K_chase=K_chase,
-        max_blend_stat=0.88,
-        max_blend_dyn=0.70,
+        max_blend_stat=0.905,
+        max_blend_dyn=0.74,
         var_gamma_stat=3.8,
         clamp_pad_stat=0.18,
-        color_sigma_stat=0.38,
+        color_sigma_stat=0.40,
         var_gamma_dyn=1.6,
-        clamp_pad_dyn=0.035,
-        color_sigma_dyn=0.12,
+        clamp_pad_dyn=0.038,
+        color_sigma_dyn=0.13,
     )
     for idx_f, rf_raw in enumerate(rgb_list):
         imageio.imwrite(output_dir / "chase_rgb" / f"{idx_f:03d}.png", rf_raw)
@@ -2042,7 +2042,7 @@ def run_causal_online_4dgs_scene(
     warp_err_masked = compute_warp_error(refined_list)
 
     metrics = {
-        "method": f"Causal-Online-4DGS v14 (30k-Step AbsGS + Anti-Needle + Ground Completion + Dual-State 30Hz + Lanczos-4 Causal 3D-TAA + 10Hz Keyframe Hybrid)",
+        "method": f"Causal-Online-4DGS v15 (30k-Step AbsGS + Anti-Needle + Ground Completion + Dual-State 30Hz + Lanczos-4 Causal 3D-TAA + 10Hz Keyframe Hybrid)",
         "difix_engine": difix_engine,
         "resolution": f"{chase_cfg.width}x{chase_cfg.height}",
         "scene": scene_dir.name,
@@ -2070,5 +2070,5 @@ def run_causal_online_4dgs_scene(
     }
     with open(output_dir / "metrics.json", "w") as f_m:
         json.dump(metrics, f_m, indent=2)
-    logger.info("Causal Online 4DGS v14 finished scene %s: %s", scene_dir.name, json.dumps(metrics))
+    logger.info("Causal Online 4DGS v15 finished scene %s: %s", scene_dir.name, json.dumps(metrics))
     return metrics
