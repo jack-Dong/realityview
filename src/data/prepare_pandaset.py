@@ -183,7 +183,12 @@ print("PANDASET_PREPROCESS_OK:", {sid!r}, flush=True)
 
 
 def _estimate_lidar_height_above_ground(proc_scene: Path, num_frames: int, up_axis_idx: int, up_sign: float) -> float:
-    """Measure exact height of PandaSet roof LiDAR above asphalt road from 64-beam ground returns."""
+    """Measure exact height of PandaSet ego_pose/lidar origin above asphalt road from 64-beam ground returns.
+
+    In PandaSet, `ego_pose` sits near wheel-hub/axle height (~0.20-0.30m above asphalt, while roof
+    cameras sit at z ~= +1.81m above `ego_pose`). Scanning `z_up in (-2.6, +0.3)` handles both
+    axle-level and roof-level lidar origins automatically!
+    """
     heights: List[float] = []
     step = max(1, num_frames // 16)
     other_axes = [a for a in (0, 1, 2) if a != up_axis_idx]
@@ -196,14 +201,14 @@ def _estimate_lidar_height_above_ground(proc_scene: Path, num_frames: int, up_ax
         pts = raw.reshape(-1, cols)[:, :3]
         r_xy = np.hypot(pts[:, other_axes[0]], pts[:, other_axes[1]])
         z_up = pts[:, up_axis_idx] * up_sign
-        near_gnd = (r_xy > 3.2) & (r_xy < 11.5) & (z_up < -0.6) & (z_up > -2.6)
+        near_gnd = (r_xy > 2.8) & (r_xy < 11.0) & (z_up > -2.6) & (z_up < 0.25)
         if near_gnd.sum() >= 50:
             z_road = float(np.percentile(z_up[near_gnd], 12))
             heights.append(-z_road)
     if not heights:
-        return 1.82
+        return 0.25
     h_med = float(np.median(heights))
-    return float(np.clip(h_med, 1.45, 2.25))
+    return float(np.clip(h_med, 0.0, 2.25))
 
 
 def export_pandaset_metadata(
@@ -303,8 +308,9 @@ def export_pandaset_metadata(
             fwd_w = np.cross(left_w, up_w)
             fwd_w /= max(np.linalg.norm(fwd_w), 1e-6)
 
-            # Vehicle center sits at x=+1.35m ahead of rear axle; roof LiDAR sits near roof center above asphalt
-            p_ego = p_l - lidar_height_m * up_w - 1.35 * fwd_w
+            # PandaSet roof front camera sits ~0.55m ahead of ego_pose; place Model 3 rear axle
+            # 0.85m behind ego_pose so roof center (x=+1.40m) aligns directly beneath the camera rig!
+            p_ego = p_l - lidar_height_m * up_w - 0.85 * fwd_w
 
             T_e = np.eye(4, dtype=np.float64)
             T_e[:3, 0] = fwd_w
