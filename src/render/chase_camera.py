@@ -31,6 +31,25 @@ class ChaseCameraConfig:
     height: int = 720
     smooth_sigma: float = 1.6
 
+    @classmethod
+    def gentle_reality_view(cls) -> "ChaseCameraConfig":
+        """Tesla Reality View low-extrapolation gentle follow-cam (2.55m height, 5.40m back).
+
+        Stays close to roof sensor height (~1.8m) to eliminate roof/zenith tearing while framing
+        the sculpted 3D ego car cleanly over the under-chassis blind spot.
+        """
+        return cls(
+            back_offset_m=5.40,
+            side_offset_m=0.0,
+            height_m=2.55,
+            look_ahead_m=22.0,
+            look_height_m=0.95,
+            fov_deg=70.0,
+            width=1280,
+            height=720,
+            smooth_sigma=1.6,
+        )
+
 
 def build_intrinsics(width: int, height: int, fov_deg: float = 68.0) -> np.ndarray:
     """Build pinhole camera intrinsic matrix K (3x3) from horizontal FOV."""

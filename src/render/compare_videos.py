@@ -24,11 +24,23 @@ logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(levelname)s %(me
 logger = logging.getLogger(__name__)
 
 
-def make_6v_mosaic(scene_dir: Path, frame_idx: int, width: int = 960, height: int = 540) -> np.ndarray:
-    """Create a 2x3 nuScenes 6-camera surround mosaic (Front row on top, Rear row on bottom)."""
-    # Camera order: top=[FL(1), F(0), FR(2)], bottom=[BL(3), B(5), BR(4)]
+def make_6v_mosaic(
+    scene_dir: Path,
+    frame_idx: int,
+    width: int = 960,
+    height: int = 540,
+    dataset_label: Optional[str] = None,
+) -> np.ndarray:
+    """Create a 2x3 6-camera surround mosaic (Front row on top, Rear/Side row on bottom)."""
+    is_pandaset = "pandaset" in str(scene_dir).lower() or (scene_dir / "ego_pose").exists()
+    # Camera order: top=[FL(1), F(0), FR(2)], bottom=[L/BL(3), B(5), R/BR(4)]
     grid_ids = [[1, 0, 2], [3, 5, 4]]
-    cam_names = {0: "FRONT", 1: "FRONT_L", 2: "FRONT_R", 3: "BACK_L", 4: "BACK_R", 5: "BACK"}
+    if is_pandaset:
+        cam_names = {0: "FRONT", 1: "FRONT_L", 2: "FRONT_R", 3: "LEFT", 4: "RIGHT", 5: "BACK"}
+        banner = dataset_label or "PandaSet 1080p 6V Input"
+    else:
+        cam_names = {0: "FRONT", 1: "FRONT_L", 2: "FRONT_R", 3: "BACK_L", 4: "BACK_R", 5: "BACK"}
+        banner = dataset_label or "nuScenes 6V Input Cameras"
     cw, ch = width // 3, height // 2
     rows = []
     for row_ids in grid_ids:
@@ -43,10 +55,10 @@ def make_6v_mosaic(scene_dir: Path, frame_idx: int, width: int = 960, height: in
         rows.append(np.concatenate(tiles, axis=1))
     mosaic = np.concatenate(rows, axis=0)
     # Banner label
-    cv2.rectangle(mosaic, (0, height - 28), (290, height), (15, 20, 28), -1)
+    cv2.rectangle(mosaic, (0, height - 28), (300, height), (15, 20, 28), -1)
     cv2.putText(
         mosaic,
-        "nuScenes 6V Input Cameras",
+        banner,
         (10, height - 9),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.52,

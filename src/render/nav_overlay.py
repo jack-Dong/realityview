@@ -455,10 +455,15 @@ def find_lead_vehicle_distance(
         seg_d = np.linalg.norm(np.diff(path_3d, axis=0), axis=1)
         path_cum = np.concatenate([[0.0], np.cumsum(seg_d)])
 
+    vehicle_keywords = (
+        "vehicle.", "car", "bus", "truck", "motorcycle", "scooter",
+        "emergency vehicle", "tram", "train", "pedicab", "other vehicle",
+    )
     lead_dist: Optional[float] = None
     for inst_id in frame_instances[str(t)]:
         info = instances_info.get(str(inst_id))
-        if not info or not info["class_name"].startswith("vehicle."):
+        cname = str(info.get("class_name", "")).lower() if info else ""
+        if not info or not any(k in cname for k in vehicle_keywords):
             continue
         f_list = info["frame_annotations"]["frame_idx"]
         if t not in f_list:
@@ -536,7 +541,8 @@ def draw_tesla_hud(
     cv2.putText(canvas, nav_sub, (84, 72), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (185, 212, 238), 1, cv2.LINE_AA)
 
     # 2) Top-right Engine / Scene Badge (dynamically measured width -> zero clipping)
-    sub_text = f"nuScenes {scene_name} | Frame {frame_idx:02d}/{total_frames:02d}"
+    scene_title = scene_name if ("pandaset" in scene_name.lower() or "nuscenes" in scene_name.lower() or "waymo" in scene_name.lower()) else f"nuScenes {scene_name}"
+    sub_text = f"{scene_title} | Frame {frame_idx:02d}/{total_frames:02d}"
     (w1, _), _ = cv2.getTextSize(method_label, cv2.FONT_HERSHEY_SIMPLEX, 0.52, 1)
     (w2, _), _ = cv2.getTextSize(sub_text, cv2.FONT_HERSHEY_SIMPLEX, 0.42, 1)
     badge_w = max(w1, w2) + 28

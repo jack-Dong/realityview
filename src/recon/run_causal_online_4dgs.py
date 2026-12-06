@@ -120,13 +120,15 @@ def fast_ssim_loss(
 
 
 class SkyEnvMap(nn.Module):
-    """Learnable 360° world-space equirectangular sky dome with lower-hemisphere asphalt lock."""
+    """Learnable 360° world-space equirectangular sky dome with circular azimuth wrap & zenith continuity."""
 
-    def __init__(self, height: int = 64, width: int = 256, device: str = "cuda") -> None:
+    def __init__(self, height: int = 128, width: int = 512, device: str = "cuda") -> None:
         super().__init__()
+        self.height = height
+        self.width = width
         y = torch.linspace(0.0, 1.0, height, device=device).view(1, 1, height, 1)
-        top = torch.tensor([0.56, 0.70, 0.86], device=device).view(1, 3, 1, 1)
-        hor = torch.tensor([0.82, 0.86, 0.90], device=device).view(1, 3, 1, 1)
+        top = torch.tensor([0.38, 0.62, 0.90], device=device).view(1, 3, 1, 1)
+        hor = torch.tensor([0.78, 0.86, 0.94], device=device).view(1, 3, 1, 1)
         gnd = torch.tensor([0.32, 0.34, 0.36], device=device).view(1, 3, 1, 1)
         sky_w = 1.0 - (y / 0.5).clamp(0.0, 1.0)
         gnd_w = ((y - 0.52) / 0.15).clamp(0.0, 1.0)
@@ -135,6 +137,34 @@ class SkyEnvMap(nn.Module):
         self.sky_logits = nn.Parameter(_logit(init_rgb))
         self.register_buffer("asphalt_col", torch.tensor([0.30, 0.32, 0.34], device=device).view(1, 1, 3))
         self._ray_cache: Dict[Tuple[int, int, float, float, float, float], torch.Tensor] = {}
+
+    @torch.no_grad()
+    def init_from_observations(
+        self,
+        sky_rgb_samples: Optional[np.ndarray] = None,
+        asphalt_rgb_median: Optional[np.ndarray] = None,
+    ) -> None:
+        """Initialize sky gradient & lower-hemisphere fallback directly from frame-0 6V observations."""
+        device = self.sky_logits.device
+        if asphalt_rgb_median is not None:
+            ac = torch.tensor(asphalt_rgb_median, dtype=torch.float32, device=device).clamp(0.08, 0.75)
+            self.asphalt_col.copy_(ac.view(1, 1, 3))
+        if sky_rgb_samples is not None and sky_rgb_samples.shape[0] >= 50:
+            # Estimate zenith (darker/bluer 25th pct luminance) and horizon (brighter 80th pct luminance)
+            lum = sky_rgb_samples @ np.array([0.299, 0.587, 0.114], dtype=np.float32)
+            order = np.argsort(lum)
+            n = len(order)
+            top_col = np.median(sky_rgb_samples[order[int(0.15 * n) : int(0.40 * n)]], axis=0)
+            hor_col = np.median(sky_rgb_samples[order[int(0.65 * n) : int(0.92 * n)]], axis=0)
+            y = torch.linspace(0.0, 1.0, self.height, device=device).view(1, 1, self.height, 1)
+            top = torch.tensor(top_col, dtype=torch.float32, device=device).clamp(0.05, 0.98).view(1, 3, 1, 1)
+            hor = torch.tensor(hor_col, dtype=torch.float32, device=device).clamp(0.05, 0.98).view(1, 3, 1, 1)
+            gnd = self.asphalt_col.view(1, 3, 1, 1)
+            sky_w = 1.0 - (y / 0.50).clamp(0.0, 1.0)
+            gnd_w = ((y - 0.52) / 0.15).clamp(0.0, 1.0)
+            init_rgb = (top * sky_w + hor * (1.0 - sky_w)) * (1.0 - gnd_w) + gnd * gnd_w
+            init_rgb = init_rgb.expand(1, 3, self.height, self.width).contiguous()
+            self.sky_logits.data.copy_(_logit(init_rgb))
 
     def _get_cam_rays(self, H: int, W: int, K: torch.Tensor) -> torch.Tensor:
         key = (H, W, round(float(K[0, 0]), 2), round(float(K[1, 1]), 2), round(float(K[0, 2]), 2), round(float(K[1, 2]), 2))
@@ -166,7 +196,13 @@ class SkyEnvMap(nn.Module):
 
     def sample_precomputed(self, grid_fp16: torch.Tensor, below_fp16: torch.Tensor) -> torch.Tensor:
         tex = torch.sigmoid(self.sky_logits)
-        sky_out = F.grid_sample(tex, grid_fp16.float(), mode="bilinear", padding_mode="border", align_corners=True)[0].permute(1, 2, 0)
+        # Circular azimuth padding eliminates the ±pi vertical seam on 360° sky dome!
+        pad_w = 2
+        tex_pad = F.pad(tex, (pad_w, pad_w, 0, 0), mode="circular")
+        g = grid_fp16.float()
+        scale_x = float(self.width) / float(self.width + 2 * pad_w)
+        g_wrap = torch.stack([g[..., 0] * scale_x, g[..., 1]], dim=-1)
+        sky_out = F.grid_sample(tex_pad, g_wrap, mode="bilinear", padding_mode="border", align_corners=True)[0].permute(1, 2, 0)
         bw = below_fp16.float()
         return sky_out * (1.0 - bw) + self.asphalt_col * bw
 
@@ -177,8 +213,14 @@ class SkyEnvMap(nn.Module):
     def tv_loss(self) -> torch.Tensor:
         tex = torch.sigmoid(self.sky_logits)
         dh = (tex[:, :, 1:, :] - tex[:, :, :-1, :]).abs().mean()
-        dw = (tex[:, :, :, 1:] - tex[:, :, :, :-1]).abs().mean()
-        return dh + dw
+        # Wrap-aware horizontal smoothness
+        dw = (tex - torch.roll(tex, shifts=1, dims=-1)).abs().mean()
+        # Zenith continuity: smoothly propagate observed upper-sky ring into unobserved zenith cap
+        z_rows = max(4, int(self.height * 0.28))
+        zenith = tex[:, :, :z_rows, :]
+        ring_ref = tex[:, :, z_rows : z_rows + 4, :].mean(dim=(2, 3), keepdim=True).detach()
+        l_zenith = ((zenith - ring_ref) ** 2).mean() + 2.0 * (zenith - zenith.mean(dim=-1, keepdim=True)).abs().mean()
+        return dh + dw + 0.5 * l_zenith
 
 
 class CamExposureAffine(nn.Module):
@@ -503,6 +545,38 @@ class DynamicGaussianParamBank:
         self.grad_cnt = self.grad_cnt[keep_mask].contiguous()
         return n_before - self.count
 
+    def reset_opacity(
+        self,
+        max_opa: float = 0.20,
+        curr_frame: Optional[int] = None,
+        max_age: Optional[int] = None,
+    ) -> int:
+        """OmniRe-style soft opacity reset: clamps opacity logits to `logit(max_opa)` & resets Adam opacity state.
+
+        Evaporates semi-opaque floaters and phantom moving-car trails while true multi-view surfaces
+        rapidly bounce back to opaque. When `curr_frame` and `max_age` are provided, only resets
+        recent frontier Gaussians (`age <= max_age`) so converged background stays rock-solid!
+        """
+        if self.count == 0 or "opas" not in self.params:
+            return 0
+        with torch.no_grad():
+            opas_p = self.params["opas"]
+            max_logit = float(math.log(max_opa / max(1.0 - max_opa, 1e-4)))
+            if curr_frame is not None and max_age is not None and self.born_frame is not None:
+                sel = (curr_frame - self.born_frame) <= int(max_age)
+            else:
+                sel = torch.ones(self.count, dtype=torch.bool, device=self.device)
+            n_reset = int(sel.sum().item())
+            if n_reset == 0:
+                return 0
+            opas_p.data[sel] = torch.clamp(opas_p.data[sel], max=max_logit)
+            if self.optimizer is not None:
+                st = self.optimizer.state.get(opas_p, None)
+                if st is not None and "exp_avg" in st:
+                    st["exp_avg"][sel] = 0.0
+                    st["exp_avg_sq"][sel] = 0.0
+            return n_reset
+
     def step_with_age_damping(
         self,
         curr_frame: int,
@@ -716,25 +790,43 @@ def load_motion_compensated_lidar_wds(
     frame_idx: int,
     ego_to_wds_frame: np.ndarray,
     cam0_start_inv: np.ndarray,
+    filter_ego_body: bool = True,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Return (pts_wds [N, 3], pts_ego [N, 3]) for exact deskewed LiDAR."""
+    """Return (pts_wds [N, 3], pts_ego [N, 3]) for nuScenes or PandaSet LiDAR, filtering ego self-hits."""
+    pts_w = np.empty((0, 3), dtype=np.float32)
+    pts_ego = np.empty((0, 3), dtype=np.float32)
+
     lidar_comp_p = scene_dir / "lidar_comp" / f"{frame_idx:03d}.bin"
     if lidar_comp_p.exists():
         pts_ego = np.fromfile(str(lidar_comp_p), dtype=np.float32).reshape(-1, 3)
         pts_w = ((ego_to_wds_frame[:3, :3] @ pts_ego.T).T + ego_to_wds_frame[:3, 3]).astype(np.float32)
-        return pts_w, pts_ego
-    lidar_p = scene_dir / "lidar" / f"{frame_idx:03d}.bin"
-    lpose_p = scene_dir / "lidar_pose" / f"{frame_idx:03d}.txt"
-    if lidar_p.exists() and lpose_p.exists():
-        raw = np.fromfile(str(lidar_p), dtype=np.float32)
-        cols = 4 if raw.size % 4 == 0 else (5 if raw.size % 5 == 0 else 3)
-        pts_l = raw.reshape(-1, cols)[:, :3]
-        l2w = cam0_start_inv @ np.loadtxt(lpose_p)
-        pts_w = ((l2w[:3, :3] @ pts_l.T).T + l2w[:3, 3]).astype(np.float32)
-        w2e = np.linalg.inv(ego_to_wds_frame)
-        pts_ego = ((w2e[:3, :3] @ pts_w.T).T + w2e[:3, 3]).astype(np.float32)
-        return pts_w, pts_ego
-    return np.empty((0, 3), dtype=np.float32), np.empty((0, 3), dtype=np.float32)
+    else:
+        lidar_p = scene_dir / "lidar" / f"{frame_idx:03d}.bin"
+        lpose_p = scene_dir / "lidar_pose" / f"{frame_idx:03d}.txt"
+        if not lpose_p.exists():
+            # PandaSet DriveStudio layout stores lidar-to-global in `ego_pose/{f:03d}.txt`
+            lpose_p = scene_dir / "ego_pose" / f"{frame_idx:03d}.txt"
+        if lidar_p.exists() and lpose_p.exists():
+            raw = np.fromfile(str(lidar_p), dtype=np.float32)
+            cols = 5 if raw.size % 5 == 0 else (4 if raw.size % 4 == 0 else 3)
+            pts_l = raw.reshape(-1, cols)[:, :3]
+            l2w = cam0_start_inv @ np.loadtxt(lpose_p)
+            pts_w = ((l2w[:3, :3] @ pts_l.T).T + l2w[:3, 3]).astype(np.float32)
+            w2e = np.linalg.inv(ego_to_wds_frame)
+            pts_ego = ((w2e[:3, :3] @ pts_w.T).T + w2e[:3, 3]).astype(np.float32)
+
+    if filter_ego_body and pts_ego.shape[0] > 0:
+        # Remove ego vehicle self-reflections (roof rack / hood / mirrors) while keeping road ground (z <= 0.18m)
+        is_ego_body = (
+            (pts_ego[:, 0] > -1.15) & (pts_ego[:, 0] < 3.85)
+            & (pts_ego[:, 1] > -1.10) & (pts_ego[:, 1] < 1.10)
+            & (pts_ego[:, 2] > 0.18) & (pts_ego[:, 2] < 2.40)
+        )
+        if is_ego_body.any():
+            keep = ~is_ego_body
+            pts_w = pts_w[keep]
+            pts_ego = pts_ego[keep]
+    return pts_w, pts_ego
 
 
 def build_local_ground_completion_pts(
@@ -1058,8 +1150,10 @@ def run_causal_online_4dgs_scene(
     mid_steps: int = 240,
     upsample_factor: int = 3,
     chase_cfg: Optional[ChaseCameraConfig] = None,
+    v16_ghost_free: bool = False,
+    taa_mode: str = "v15_legacy",
 ) -> Dict:
-    """Run Plan A (v11): 30k-Step GPU-Prefetched Causal Online 4DGS with Age-Damping & Ground Completion."""
+    """Run Plan A Causal Online 4DGS (v15 / v16 Ghost-Free PandaSet HD + Closed SkyDome + Zero-Dynamic-TAA)."""
     install_shims_if_missing()
     if str(dggt_root) not in sys.path:
         sys.path.insert(0, str(dggt_root))
@@ -1072,17 +1166,20 @@ def run_causal_online_4dgs_scene(
     chase_cfg = chase_cfg or ChaseCameraConfig()
     upsample_factor = max(1, int(upsample_factor))
     out_fps = 10 * upsample_factor
+    chase_near = 1.4 if chase_cfg.back_offset_m < 6.5 else 2.6
 
     output_dir.mkdir(parents=True, exist_ok=True)
     (output_dir / "chase_rgb").mkdir(exist_ok=True)
     (output_dir / "chase_difix_rgb").mkdir(exist_ok=True)
     (output_dir / "chase_depth").mkdir(exist_ok=True)
     (output_dir / "chase_dyn_depth").mkdir(exist_ok=True)
+    (output_dir / "keyframes").mkdir(exist_ok=True)
 
     meta = np.load(scene_dir / "realityview_meta.npz")
     ego_to_wds_all = meta["ego_to_wds"]
     cam_to_wds_all = meta["cam_to_wds"]
     cam0_start_inv = np.linalg.inv(meta["cam0_start"])
+    dataset_name = str(meta["dataset"]) if "dataset" in meta else "nuscenes"
     t_master_sec = np.asarray(
         meta["t_master_sec"] if "t_master_sec" in meta else meta["timestamps_sec"],
         dtype=np.float64,
@@ -1131,19 +1228,35 @@ def run_causal_online_4dgs_scene(
 
     all_cams = [0, 1, 2, 3, 4, 5]
     front_cams = [0, 1, 2]
-    sample_img = load_resized_images([scene_dir / "images" / f"{warmup_start:03d}_0.jpg"])
+    first_img_p = scene_dir / "images" / f"{warmup_start:03d}_0.jpg"
+    first_bgr = cv2.imread(str(first_img_p))
+    orig_h, orig_w = (first_bgr.shape[:2] if first_bgr is not None else (900, 1600))
+    sample_img = load_resized_images([first_img_p])
     H_dggt, W_dggt = sample_img.shape[-2:]
-    Ks_dggt_np = load_scaled_nuscenes_intrinsics(scene_dir, front_cams, target_w=W_dggt, target_h=H_dggt)
-    Ks_train_np = load_scaled_nuscenes_intrinsics(scene_dir, all_cams, target_w=train_w, target_h=train_h)
+    Ks_dggt_np = load_scaled_nuscenes_intrinsics(
+        scene_dir, front_cams, target_w=W_dggt, target_h=H_dggt, orig_w=orig_w, orig_h=orig_h
+    )
+    Ks_train_np = load_scaled_nuscenes_intrinsics(
+        scene_dir, all_cams, target_w=train_w, target_h=train_h, orig_w=orig_w, orig_h=orig_h
+    )
 
+    ver_str = "v16-GhostFree" if v16_ghost_free else "v15"
     logger.info(
-        "Starting Plan A (v11) 30k-Step GPU-Prefetched Causal 4DGS on %s (VRAM=%.1f GB) | scene=%s | "
-        "6V @ %dx%d | warmup=%d steps, seed_win=%d steps, mid=%d steps",
+        "Starting Causal Online 4DGS %s on %s (VRAM=%.1f GB) | dataset=%s scene=%s (%dx%d -> %dx%d) | "
+        "chase=(back=%.2fm, h=%.2fm, near=%.1fm) | taa=%s | warmup=%d, seed_win=%d, mid=%d",
+        ver_str,
         torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU",
         vram_gb,
+        dataset_name,
         scene_dir.name,
+        orig_w,
+        orig_h,
         train_w,
         train_h,
+        chase_cfg.back_offset_m,
+        chase_cfg.height_m,
+        chase_near,
+        taa_mode,
         warmup_steps,
         stream_steps,
         mid_steps,
@@ -1160,8 +1273,9 @@ def run_causal_online_4dgs_scene(
     gc.collect()
     dggt_model = dggt_model.to(device).eval()
 
+    max_st_pts = 2_400_000 if vram_gb >= 36.0 else 1_600_000
     static_gs = DynamicGaussianParamBank(
-        max_points=2_400_000,
+        max_points=max_st_pts,
         lr_means=1.8e-4,
         lr_sh0=7.5e-3,
         lr_sh1=2.5e-4,
@@ -1172,17 +1286,18 @@ def run_causal_online_4dgs_scene(
         device=device,
     )
     dynamic_gs = DynamicGaussianParamBank(
-        max_points=400_000,
+        max_points=450_000,
         lr_means=2.5e-4,
-        lr_sh0=8.0e-3,
+        lr_sh0=8.5e-3,
         lr_sh1=2.5e-4,
-        lr_opas=7.5e-2,
+        lr_opas=8.0e-2,
         lr_scales=1.0e-2,
         lr_quats=2.5e-3,
         track_actor_ids=True,
         device=device,
     )
-    sky_dome = SkyEnvMap(height=64, width=256, device=device)
+    sky_dome = SkyEnvMap(height=128 if v16_ghost_free else 64, width=512 if v16_ghost_free else 256, device=device)
+    sky_initialized_from_obs = False
     cam_exp = CamExposureAffine(num_cams=6, device=device)
     sky_opt = torch.optim.Adam(
         [
@@ -1258,9 +1373,42 @@ def run_causal_online_4dgs_scene(
         cat = tuple(torch.cat([p[i] for p in parts], dim=0) for i in range(5))
         return (*cat, n_static, vis_dyn_idx)
 
+    def carve_static_in_actor_boxes(curr_f: int) -> None:
+        """v16 Ghost-Free Decoupling: remove static Gaussians trapped inside moving actor 3D volumes (above road)."""
+        if static_gs.count < 5000:
+            return
+        actors_at_f = frame_to_actors.get(curr_f, [])
+        if not actors_at_f:
+            return
+        with torch.no_grad():
+            pts = static_gs.params["means"].data
+            keep = torch.ones(pts.shape[0], dtype=torch.bool, device=device)
+            for _, o2w_f, bs in actors_at_f:
+                w2o = np.linalg.inv(o2w_f).astype(np.float32)
+                R_t = torch.from_numpy(w2o[:3, :3]).to(device)
+                t_t = torch.from_numpy(w2o[:3, 3]).to(device)
+                p_loc = pts @ R_t.T + t_t.view(1, 3)
+                hx = float(bs[0]) * 0.5 + 0.14
+                hy = float(bs[1]) * 0.5 + 0.14
+                hz = float(bs[2]) * 0.5
+                # Carve vehicle/human body volume while preserving the asphalt road under tires (z <= -hz + 0.28m)!
+                in_vol = (
+                    (p_loc[:, 0].abs() <= hx)
+                    & (p_loc[:, 1].abs() <= hy)
+                    & (p_loc[:, 2] >= -hz + 0.28)
+                    & (p_loc[:, 2] <= hz + 0.16)
+                )
+                keep &= ~in_vol
+            if int(keep.sum().item()) > 5000 and not keep.all():
+                static_gs.prune(keep)
+
     def ingest_causal_frame(f: int, run_dggt_seed: bool = True) -> None:
+        nonlocal sky_initialized_from_obs
         ego_pos_f = ego_to_wds_all[f, :3, 3].astype(np.float32)
         pts_lidar_w, pts_lidar_ego = load_motion_compensated_lidar_wds(scene_dir, f, ego_to_wds_all[f], cam0_start_inv)
+
+        if v16_ghost_free:
+            carve_static_in_actor_boxes(f)
 
         cam_rgbs: List[np.ndarray] = []
         cam_skys: List[np.ndarray] = []
@@ -1274,7 +1422,7 @@ def run_causal_online_4dgs_scene(
             bgr = cv2.imread(str(scene_dir / "images" / f"{f:03d}_{c}.jpg"))
             rgb = cv2.cvtColor(cv2.resize(bgr, (train_w, train_h), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB)
             sky_p = scene_dir / "sky_masks" / f"{f:03d}_{c}.png"
-            sky_raw = cv2.imread(str(sky_p), cv2.IMREAD_GRAYSCALE) if sky_p.exists() else np.zeros((900, 1600), np.uint8)
+            sky_raw = cv2.imread(str(sky_p), cv2.IMREAD_GRAYSCALE) if sky_p.exists() else np.zeros((orig_h, orig_w), np.uint8)
             sky = (cv2.resize(sky_raw, (train_w, train_h), interpolation=cv2.INTER_NEAREST) > 127).astype(np.uint8) * 255
 
             c2w = cam_to_wds_all[f, c].astype(np.float32)
@@ -1288,8 +1436,14 @@ def run_causal_online_4dgs_scene(
                 if bm is not None:
                     tracked_mask |= bm > 0
 
+            # In v16_ghost_free, mask ALL untracked fine dynamic pixels (both humans AND untracked moving vehicles)
+            # so untracked movers can never smear ghost shadows onto static background!
+            dyn_all_p = scene_dir / "fine_dynamic_masks" / "all" / f"{f:03d}_{c}.png"
             hum_p = scene_dir / "fine_dynamic_masks" / "human" / f"{f:03d}_{c}.png"
-            if hum_p.exists():
+            if v16_ghost_free and dyn_all_p.exists():
+                dyn_any = cv2.resize(cv2.imread(str(dyn_all_p), cv2.IMREAD_GRAYSCALE), (train_w, train_h), interpolation=cv2.INTER_NEAREST) > 127
+                ignore = dyn_any & (~tracked_mask)
+            elif hum_p.exists():
                 hum = cv2.resize(cv2.imread(str(hum_p), cv2.IMREAD_GRAYSCALE), (train_w, train_h), interpolation=cv2.INTER_NEAREST) > 127
                 ignore = hum & (~tracked_mask)
             else:
@@ -1349,6 +1503,21 @@ def run_causal_online_4dgs_scene(
         while len(obs_frame_order) > obs_window_frames:
             old_f = obs_frame_order.popleft()
             obs_by_frame.pop(old_f, None)
+
+        # Data-driven SkyDome & asphalt fallback init on the very first ingested frame (zero overcast bias!)
+        if v16_ghost_free and not sky_initialized_from_obs:
+            sky_samples = []
+            road_samples = []
+            for c_i in all_cams:
+                sm_i = cam_skys[c_i] > 127
+                if sm_i.sum() >= 30:
+                    sky_samples.append((cam_rgbs[c_i][sm_i].astype(np.float32) / 255.0)[::8])
+                bot_r = cam_rgbs[c_i][int(train_h * 0.72) :, int(train_w * 0.30) : int(train_w * 0.70)]
+                road_samples.append(bot_r.reshape(-1, 3).astype(np.float32) / 255.0)
+            sky_cat = np.concatenate(sky_samples, axis=0) if sky_samples else None
+            road_med = np.median(np.concatenate(road_samples, axis=0), axis=0) if road_samples else None
+            sky_dome.init_from_observations(sky_rgb_samples=sky_cat, asphalt_rgb_median=road_med)
+            sky_initialized_from_obs = True
 
         # Helper to colorize any 3D static point set from best-centered camera among all 6V
         def colorize_static_6v(pts_w: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
@@ -1414,7 +1583,8 @@ def run_causal_online_4dgs_scene(
                 has_col = best_score < 1e8
                 if has_col.any():
                     cand_loc_c, cand_w_c, best_rgb_c = cand_loc[has_col], cand_w[has_col], best_rgb[has_col]
-                    vox = np.floor(cand_loc_c / 0.08).astype(np.int32)
+                    dyn_vox_m = 0.055 if v16_ghost_free else 0.08
+                    vox = np.floor(cand_loc_c / dyn_vox_m).astype(np.int32)
                     keep_i = []
                     for i_p in range(len(vox)):
                         key = (a_idx, int(vox[i_p, 0]), int(vox[i_p, 1]), int(vox[i_p, 2]))
@@ -1424,7 +1594,7 @@ def run_causal_online_4dgs_scene(
                     if keep_i:
                         ki = np.asarray(keep_i, dtype=np.int32)
                         dist_a = np.linalg.norm(cand_w_c[ki] - ego_pos_f[None, :], axis=-1)
-                        a_scl = np.clip(0.008 * dist_a, 0.055, 0.14)[:, None].repeat(3, axis=1).astype(np.float32)
+                        a_scl = np.clip(0.007 * dist_a, 0.042 if v16_ghost_free else 0.055, 0.13)[:, None].repeat(3, axis=1).astype(np.float32)
                         dyn_seed_pts.append(cand_loc_c[ki])
                         dyn_seed_rgbs.append(best_rgb_c[ki])
                         dyn_seed_scls.append(a_scl)
@@ -1435,7 +1605,7 @@ def run_causal_online_4dgs_scene(
                     means=torch.from_numpy(np.concatenate(dyn_seed_pts, axis=0)),
                     rgbs=torch.from_numpy(np.concatenate(dyn_seed_rgbs, axis=0)),
                     scales_m=torch.from_numpy(np.concatenate(dyn_seed_scls, axis=0)),
-                    init_opa=0.75,
+                    init_opa=0.82 if v16_ghost_free else 0.75,
                     actor_ids=torch.from_numpy(np.concatenate(dyn_seed_aids, axis=0)),
                     curr_frame=f,
                 )
@@ -1696,15 +1866,17 @@ def run_causal_online_4dgs_scene(
             sh1_reg = (sh[:, 1:, :] ** 2).mean()
             loss = 0.80 * l1_loss + 0.20 * ssim_l + 0.08 * sh1_reg + 0.02 * cam_exp.reg_loss()
 
-            # 2) Sky opacity suppression + watertight alpha>=0.97 completeness prior
+            # 2) Sky opacity suppression + watertight alpha>=0.98 completeness prior + zenith continuity
+            sky_a_w = 0.42 if v16_ghost_free else 0.25
+            sky_tv_w = 0.015 if v16_ghost_free else 0.005
             if obs.sky_mask_t.any():
                 l_sky_alpha = alpha[obs.sky_mask_t].mean()
                 l_sky_rgb = (sky_rgb[obs.sky_mask_t] - gt_rgb[obs.sky_mask_t]).abs().mean()
-                loss = loss + 0.25 * l_sky_alpha + 0.15 * l_sky_rgb
+                loss = loss + sky_a_w * l_sky_alpha + 0.18 * l_sky_rgb
             non_sky_valid = (~obs.sky_mask_t) & obs.valid_mask_t
             if non_sky_valid.any():
                 loss = loss + 0.18 * F.relu(0.98 - alpha[non_sky_valid]).mean()
-            loss = loss + 0.005 * sky_dome.tv_loss()
+            loss = loss + sky_tv_w * sky_dome.tv_loss()
 
             # 3) Exact ±2cm metric LiDAR Huber depth supervision
             if obs.lidar_u_t.numel() > 20:
@@ -1722,7 +1894,7 @@ def run_causal_online_4dgs_scene(
             l_scale = F.relu(max_s - max_allowed).mean()
             l_aspect = F.relu(max_s / min_s.clamp(min=0.008) - 6.0).mean()
             l_opa_bin = (alpha * (1.0 - alpha)).mean()
-            loss = loss + 0.07 * l_scale + 0.015 * l_aspect + 0.002 * l_opa_bin
+            loss = loss + 0.07 * l_scale + 0.015 * l_aspect + (0.006 if v16_ghost_free else 0.002) * l_opa_bin
 
             loss.backward()
 
@@ -1750,14 +1922,18 @@ def run_causal_online_4dgs_scene(
                                 dynamic_gs.grad_acc.index_add_(0, local_dy_ids, gnorm[dy_m])
                                 dynamic_gs.grad_cnt.index_add_(0, local_dy_ids, torch.ones_like(gnorm[dy_m]))
 
-            # Full unconstrained optimization so distant Gaussians refine & prune floaters cleanly as ego approaches!
-            static_gs.optimizer.step()
+            if v16_ghost_free:
+                # Gentle age-damped locking keeps converged asphalt/facades immune to transient moving-car shadows
+                # while brand-new frontier & dynamic actors converge at 1.0x full speed!
+                static_gs.step_with_age_damping(curr_frame=curr_t, mid_age=5, old_age=10, mid_damp=0.35, old_damp=0.12)
+            else:
+                static_gs.optimizer.step()
             if dynamic_gs.optimizer is not None:
                 dynamic_gs.optimizer.step()
             sky_opt.step()
 
     # =========================================================================
-    # PHASE 1: Causal Warmup Ingestion + 2000-Step Multi-Stage Convergence
+    # PHASE 1: Causal Warmup Ingestion + Multi-Stage Convergence (+ Opacity Reset in v16)
     # =========================================================================
     t0_wall = time.time()
     logger.info("Phase 1: Causal warmup ingestion (%d..%d)...", warmup_start, actual_start - 1)
@@ -1769,30 +1945,51 @@ def run_causal_online_4dgs_scene(
         "Warmup seeded %d static + %d dynamic Gaussians; optimizing %d warmup steps...",
         static_gs.count, dynamic_gs.count, warmup_steps,
     )
-    optimize_causal_window(
-        curr_t=max(warmup_start, actual_start - 1),
-        num_steps=warmup_steps,
-        densify_steps=(warmup_steps // 4, warmup_steps // 2, (3 * warmup_steps) // 4),
-        frontier_steps=180,
-    )
+    if v16_ghost_free:
+        w_half = warmup_steps // 2
+        optimize_causal_window(
+            curr_t=max(warmup_start, actual_start - 1),
+            num_steps=w_half,
+            densify_steps=(w_half // 2,),
+            frontier_steps=60,
+        )
+        # OmniRe-style mid-warmup soft opacity reset evaporates early floaters & moving-car shadows!
+        static_gs.reset_opacity(max_opa=0.22)
+        if dynamic_gs.count > 0:
+            dynamic_gs.reset_opacity(max_opa=0.28)
+        optimize_causal_window(
+            curr_t=max(warmup_start, actual_start - 1),
+            num_steps=warmup_steps - w_half,
+            densify_steps=((warmup_steps - w_half) // 2,),
+            frontier_steps=160,
+        )
+        carve_static_floaters(max(warmup_start, actual_start - 1))
+    else:
+        optimize_causal_window(
+            curr_t=max(warmup_start, actual_start - 1),
+            num_steps=warmup_steps,
+            densify_steps=(warmup_steps // 4, warmup_steps // 2, (3 * warmup_steps) // 4),
+            frontier_steps=180,
+        )
     # Calm SkyDome & CamExposure LRs after warmup -> smooth sky without 10Hz flicker!
     sky_opt.param_groups[0]["lr"] = 3.0e-3
     sky_opt.param_groups[1]["lr"] = 2.0e-3
 
     # =========================================================================
-    # PHASE 2: Strictly Causal Online Streaming Loop (~30k Steps + Dual-State 30Hz!)
+    # PHASE 2: Strictly Causal Online Streaming Loop (Dual-State 30Hz + Periodic Frontier Opacity Reset)
     # =========================================================================
     chase_rgb_frames: List[Optional[np.ndarray]] = [None] * num_hi_frames
     chase_alpha_frames: List[Optional[np.ndarray]] = [None] * num_hi_frames
     chase_depth_frames: List[Optional[np.ndarray]] = [None] * num_hi_frames
     chase_dyn_depth_frames: List[Optional[np.ndarray]] = [None] * num_hi_frames
     ref_front_frames: List[Optional[np.ndarray]] = [None] * num_hi_frames
+    front_pred_frames: List[np.ndarray] = []
     front_psnrs: List[float] = []
     front_ssims: List[float] = []
     chase_alphas_mean: List[float] = []
     H_c, W_c = chase_cfg.height, chase_cfg.width
 
-    for f in tqdm(range(actual_start, end_frame), desc=f"CausalOnline4DGS-v15[{scene_dir.name}]"):
+    for f in tqdm(range(actual_start, end_frame), desc=f"CausalOnline4DGS-{ver_str}[{scene_dir.name}]"):
         hi_tasks = frame_to_hi_tasks.get(f, [])
         n_tasks = len(hi_tasks)
 
@@ -1813,7 +2010,7 @@ def run_causal_online_4dgs_scene(
                         means=m_p, quats=q_p, scales=s_p, opacities=o_p, colors=sh_p,
                         viewmats=w2c_ch, Ks=K_chase_t.unsqueeze(0), width=W_c, height=H_c,
                         sh_degree=1, render_mode="RGB+ED", packed=True, rasterize_mode="antialiased",
-                        near_plane=2.6, far_plane=250.0,
+                        near_plane=chase_near, far_plane=250.0,
                     )
                     sky_p = sky_dome(c2w_ch, K_chase_t, H_c, W_c)
                     pa = p_alp[0, ..., 0]
@@ -1825,6 +2022,12 @@ def run_causal_online_4dgs_scene(
 
         do_dg = ((f - actual_start) % window_stride == 0) or (f == end_frame - 1)
         ingest_causal_frame(f, run_dggt_seed=do_dg)
+
+        # Periodic soft frontier opacity reset (every 9 frames on seed steps) to evaporate emerging floaters!
+        if v16_ghost_free and do_dg and (f > actual_start) and ((f - actual_start) % 9 == 0):
+            static_gs.reset_opacity(max_opa=0.25, curr_frame=f, max_age=14)
+            if dynamic_gs.count > 0:
+                dynamic_gs.reset_opacity(max_opa=0.30, curr_frame=f, max_age=10)
 
         # FIXED SCHEDULE: ALWAYS run full `stream_steps` + multi-stage densify IMMEDIATELY AFTER DGGT seeding!
         if do_dg:
@@ -1855,6 +2058,7 @@ def run_causal_online_4dgs_scene(
             gt_f0 = (obs_f0.rgb_u8_t.float() / 255.0).cpu().numpy()
             front_psnrs.append(float(peak_signal_noise_ratio(gt_f0, pred_f0, data_range=1.0)))
             front_ssims.append(float(structural_similarity(gt_f0, pred_f0, channel_axis=2, data_range=1.0)))
+            front_pred_frames.append((pred_f0 * 255.0).astype(np.uint8))
 
             ref_front_u8 = imageio.imread(scene_dir / "images" / f"{f:03d}_0.jpg")[:, :, :3]
             for k_i, (hi_idx, t_hi) in enumerate(hi_tasks):
@@ -1867,7 +2071,7 @@ def run_causal_online_4dgs_scene(
                     means=m_hi, quats=q_hi, scales=s_hi, opacities=o_hi, colors=sh_hi,
                     viewmats=w2c_ch, Ks=K_chase_t.unsqueeze(0), width=W_c, height=H_c,
                     sh_degree=1, render_mode="RGB+ED", packed=True, rasterize_mode="antialiased",
-                    near_plane=2.6, far_plane=250.0,
+                    near_plane=chase_near, far_plane=250.0,
                 )
                 sky_ch = sky_dome(c2w_ch, K_chase_t, H_c, W_c)
                 c_a = c_alp[0, ..., 0]
@@ -1897,7 +2101,7 @@ def run_causal_online_4dgs_scene(
                         means=dm_hi, quats=dq_hi, scales=ds_hi, opacities=do_hi, colors=dsh_hi,
                         viewmats=w2c_ch, Ks=K_chase_t.unsqueeze(0), width=W_c, height=H_c,
                         sh_degree=1, render_mode="RGB+ED", packed=True, rasterize_mode="antialiased",
-                        near_plane=2.6, far_plane=250.0,
+                        near_plane=chase_near, far_plane=250.0,
                     )
                     da = d_alp[0, ..., 0].cpu().numpy()
                     dd = d_ren[0, ..., -1].cpu().numpy()
@@ -1916,10 +2120,14 @@ def run_causal_online_4dgs_scene(
 
     recon_time_sec = time.time() - t0_wall
     logger.info(
-        "Scene %s v15 finished in %.1fs | static=%d, dynamic=%d | front_psnr=%.2f dB, front_ssim=%.4f, ground_alpha=%.4f",
-        scene_dir.name, recon_time_sec, static_gs.count, dynamic_gs.count,
+        "Scene %s %s finished in %.1fs | static=%d, dynamic=%d | front_psnr=%.2f dB, front_ssim=%.4f, ground_alpha=%.4f",
+        scene_dir.name, ver_str, recon_time_sec, static_gs.count, dynamic_gs.count,
         float(np.mean(front_psnrs)), float(np.mean(front_ssims)), float(np.mean(chase_alphas_mean)),
     )
+
+    if front_pred_frames:
+        imageio.mimwrite(str(output_dir / "front_cam.mp4"), front_pred_frames, fps=10, codec="libx264", quality=8)
+        imageio.imwrite(output_dir / "keyframes" / "front_cam_mid.jpg", front_pred_frames[len(front_pred_frames) // 2], quality=92)
 
     del dggt_model, static_gs, dynamic_gs, sky_dome, cam_exp, sky_opt, obs_by_frame, dggt_depth_cache
     gc.collect()
@@ -1931,29 +2139,54 @@ def run_causal_online_4dgs_scene(
     dyn_depth_list = [x for x in chase_dyn_depth_frames if x is not None]
     ref_list = [x for x in ref_front_frames if x is not None]
 
-    # Strictly Causal Lanczos-4 3D-Warped TAA (zero recursive blur, tight dynamic clamp -> zero ghosting!)
-    rgb_list = stabilize_chase_stream_causal_3d_taa(
-        rgb_list=raw_pre_taa_list,
-        depth_list=depth_list,
-        dyn_depth_list=dyn_depth_list,
-        chase_c2w=chase_c2w,
-        chase_w2c=chase_w2c,
-        K_chase=K_chase,
-        max_blend_stat=0.905,
-        max_blend_dyn=0.74,
-        var_gamma_stat=3.8,
-        clamp_pad_stat=0.18,
-        color_sigma_stat=0.40,
-        var_gamma_dyn=1.6,
-        clamp_pad_dyn=0.038,
-        color_sigma_dyn=0.13,
-    )
+    if taa_mode == "zero":
+        # 100% Pure Optical Zero-TAA 4DGS (ZERO temporal smearing or moving-car trailing!)
+        rgb_list = list(raw_pre_taa_list)
+    elif taa_mode == "static_light":
+        # Ultra-light static-only Lanczos-4 3D-AA with STRICTLY ZERO dynamic blending!
+        rgb_list = stabilize_chase_stream_causal_3d_taa(
+            rgb_list=raw_pre_taa_list,
+            depth_list=depth_list,
+            dyn_depth_list=dyn_depth_list,
+            chase_c2w=chase_c2w,
+            chase_w2c=chase_w2c,
+            K_chase=K_chase,
+            max_blend_stat=0.35,
+            max_blend_dyn=0.0,
+            var_gamma_stat=2.2,
+            clamp_pad_stat=0.06,
+            color_sigma_stat=0.16,
+            var_gamma_dyn=1.0,
+            clamp_pad_dyn=0.0,
+            color_sigma_dyn=0.05,
+        )
+    else:
+        # Legacy v15 heavy TAA
+        rgb_list = stabilize_chase_stream_causal_3d_taa(
+            rgb_list=raw_pre_taa_list,
+            depth_list=depth_list,
+            dyn_depth_list=dyn_depth_list,
+            chase_c2w=chase_c2w,
+            chase_w2c=chase_w2c,
+            K_chase=K_chase,
+            max_blend_stat=0.905,
+            max_blend_dyn=0.74,
+            var_gamma_stat=3.8,
+            clamp_pad_stat=0.18,
+            color_sigma_stat=0.40,
+            var_gamma_dyn=1.6,
+            clamp_pad_dyn=0.038,
+            color_sigma_dyn=0.13,
+        )
     for idx_f, rf_raw in enumerate(rgb_list):
         imageio.imwrite(output_dir / "chase_rgb" / f"{idx_f:03d}.png", rf_raw)
     imageio.mimwrite(str(output_dir / "chase_raw.mp4"), rgb_list, fps=out_fps, codec="libx264", quality=8)
+    for frac, tag in [(0.15, "early"), (0.50, "mid"), (0.85, "late")]:
+        kf_i = min(len(rgb_list) - 1, int(len(rgb_list) * frac))
+        imageio.imwrite(output_dir / "keyframes" / f"chase_pure_{tag}.jpg", rgb_list[kf_i], quality=92)
 
     # =========================================================================
-    # PHASE 3: 10Hz Keyframe-Anchored Hybrid Temporal Polish (ZERO Boiling!)
+    # PHASE 3: Hole Fill & Optional Static-Only Light AA / Keyframe Hybrid Polish
     # =========================================================================
     difix_time_sec = 0.0
     hole_weights: List[np.ndarray] = []
@@ -1995,7 +2228,7 @@ def run_causal_online_4dgs_scene(
             post_ema_alpha=0.80,
             device=device,
         )
-        # Light final Lanczos-4 causal 3D-TAA pass to align Difix keyframe deltas seamlessly with 30fps geometry
+        # Static-only light AA in v16 (ZERO dynamic trailing!)
         refined_list = stabilize_chase_stream_causal_3d_taa(
             rgb_list=refined_list,
             depth_list=depth_list,
@@ -2003,16 +2236,39 @@ def run_causal_online_4dgs_scene(
             chase_c2w=chase_c2w,
             chase_w2c=chase_w2c,
             K_chase=K_chase,
-            max_blend_stat=0.45,
-            max_blend_dyn=0.35,
-            var_gamma_stat=3.5,
-            clamp_pad_stat=0.14,
-            color_sigma_stat=0.30,
+            max_blend_stat=0.40,
+            max_blend_dyn=0.0 if v16_ghost_free else 0.35,
+            var_gamma_stat=3.0 if v16_ghost_free else 3.5,
+            clamp_pad_stat=0.10 if v16_ghost_free else 0.14,
+            color_sigma_stat=0.24 if v16_ghost_free else 0.30,
             var_gamma_dyn=1.5,
             clamp_pad_dyn=0.030,
             color_sigma_dyn=0.10,
         )
         difix_time_sec = time.time() - t_df0
+    elif v16_ghost_free and taa_mode == "zero":
+        # v16 second track: Pure Optical + Hole-Only Telea + Ultra-Light Static-Only 3D-AA (0.0 dynamic blend!)
+        difix_engine = "static_only_light_aa_zero_dyn_taa"
+        hole_filled = [
+            np.clip(r.astype(np.float32) * (1.0 - w[..., None]) + t_i.astype(np.float32) * w[..., None], 0, 255).astype(np.uint8)
+            for r, t_i, w in zip(rgb_list, telea_list, hole_weights)
+        ]
+        refined_list = stabilize_chase_stream_causal_3d_taa(
+            rgb_list=hole_filled,
+            depth_list=depth_list,
+            dyn_depth_list=dyn_depth_list,
+            chase_c2w=chase_c2w,
+            chase_w2c=chase_w2c,
+            K_chase=K_chase,
+            max_blend_stat=0.35,
+            max_blend_dyn=0.0,
+            var_gamma_stat=2.2,
+            clamp_pad_stat=0.06,
+            color_sigma_stat=0.16,
+            var_gamma_dyn=1.0,
+            clamp_pad_dyn=0.0,
+            color_sigma_dyn=0.05,
+        )
     else:
         difix_engine = "alpha_masked_telea"
         refined_list = [
@@ -2042,9 +2298,19 @@ def run_causal_online_4dgs_scene(
     warp_err_masked = compute_warp_error(refined_list)
 
     metrics = {
-        "method": f"Causal-Online-4DGS v15 (30k-Step AbsGS + Anti-Needle + Ground Completion + Dual-State 30Hz + Lanczos-4 Causal 3D-TAA + 10Hz Keyframe Hybrid)",
+        "method": (
+            f"Causal-Online-4DGS v16 (PandaSet HD + Gentle Chase 2.55m + Closed SkyDome + "
+            f"OpacityReset + 3D Box Static Carving + Age-Damped Lock + Zero-Dynamic-TAA)"
+            if v16_ghost_free
+            else "Causal-Online-4DGS v15 (30k-Step AbsGS + Anti-Needle + Ground Completion + Dual-State 30Hz + Lanczos-4 Causal 3D-TAA + 10Hz Keyframe Hybrid)"
+        ),
+        "dataset": dataset_name,
         "difix_engine": difix_engine,
+        "taa_mode": taa_mode,
+        "train_resolution": f"{train_w}x{train_h}",
         "resolution": f"{chase_cfg.width}x{chase_cfg.height}",
+        "chase_back_m": chase_cfg.back_offset_m,
+        "chase_height_m": chase_cfg.height_m,
         "scene": scene_dir.name,
         "start_frame": actual_start,
         "end_frame": end_frame,
@@ -2070,5 +2336,5 @@ def run_causal_online_4dgs_scene(
     }
     with open(output_dir / "metrics.json", "w") as f_m:
         json.dump(metrics, f_m, indent=2)
-    logger.info("Causal Online 4DGS v15 finished scene %s: %s", scene_dir.name, json.dumps(metrics))
+    logger.info("Causal Online 4DGS %s finished scene %s: %s", ver_str, scene_dir.name, json.dumps(metrics))
     return metrics
