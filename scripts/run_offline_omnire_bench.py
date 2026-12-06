@@ -154,6 +154,8 @@ def render_custom_trajectory(
     width: int,
     height: int,
     device: torch.device,
+    num_ts: int,
+    num_cams: int = 6,
     desc: str = "Render",
 ) -> Tuple[List[np.ndarray], List[np.ndarray], List[np.ndarray]]:
     """Render arbitrary SE(3) camera trajectory through DriveStudio MultiTrainer."""
@@ -171,6 +173,8 @@ def render_custom_trajectory(
             c2w = torch.from_numpy(c2ws[i]).float().to(device)
             origins, viewdirs, direction_norm = get_rays(xf, yf, c2w, K_t)
             nt = float(np.clip(normed_times[i], 0.0, 1.0))
+            t_near = int(np.clip(round(nt * max(num_ts - 1, 1)), 0, max(num_ts - 1, 0)))
+            front_img_idx = t_near * num_cams  # consistent CAM_FRONT Affine exposure, zero cross-cam flicker
             cam_infos = {
                 "camera_to_world": c2w,
                 "intrinsics": K_t,
@@ -181,8 +185,8 @@ def render_custom_trajectory(
                 "origins": origins.reshape(height, width, 3),
                 "viewdirs": viewdirs.reshape(height, width, 3),
                 "direction_norm": direction_norm.reshape(height, width, 1),
-                "img_idx": torch.full((height, width), i, dtype=torch.long, device=device),
-                "frame_idx": torch.full((height, width), i, dtype=torch.long, device=device),
+                "img_idx": torch.full((height, width), front_img_idx, dtype=torch.long, device=device),
+                "frame_idx": torch.full((height, width), t_near, dtype=torch.long, device=device),
                 "normed_time": torch.full((height, width), nt, dtype=torch.float32, device=device),
                 "pixel_coords": pixel_coords,
             }
@@ -199,6 +203,8 @@ def render_custom_trajectory(
 
 def prepare_pandaset_scene(work_dir: Path, drivestudio_root: Path, scene_id: int = 1) -> Path:
     """Download & preprocess 1 PandaSet scene (1080p 6V + 64-beam LiDAR) via HTTP Range from georghess/pandaset."""
+    from concurrent.futures import ThreadPoolExecutor
+
     sid = f"{scene_id:03d}"
     ps_base = work_dir / "data" / "pandaset"
     raw_dir = ps_base / "raw"
@@ -217,50 +223,70 @@ def prepare_pandaset_scene(work_dir: Path, drivestudio_root: Path, scene_id: int
     raw_dir.mkdir(parents=True, exist_ok=True)
     proc_dir.mkdir(parents=True, exist_ok=True)
 
-    # Extract ONLY scene `sid` (~400 MB) via HTTP Range (remotezip) from official HuggingFace mirror georghess/pandaset
+    # Extract ONLY scene `sid` (~400 MB) via multi-threaded HTTP Range (remotezip) from georghess/pandaset
     if not (raw_dir / sid / "camera").exists():
-        logger.info("Extracting ONLY PandaSet scene %s via HTTP Range (remotezip) from georghess/pandaset...", sid)
+        logger.info("Extracting ONLY PandaSet scene %s via 8-thread HTTP Range (remotezip)...", sid)
         subprocess.run([sys.executable, "-m", "pip", "install", "-q", "remotezip"], check=True)
         from remotezip import RemoteZip
         url_full = "https://huggingface.co/datasets/georghess/pandaset/resolve/main/pandaset.zip"
         with RemoteZip(url_full) as rz:
-            names = [n for n in rz.namelist() if n.startswith(f"{sid}/") or n.startswith(f"pandaset/{sid}/")]
+            names = [
+                n for n in rz.namelist()
+                if (n.startswith(f"{sid}/") or n.startswith(f"pandaset/{sid}/")) and not n.endswith("/")
+            ]
             if not names:
                 sample_top = sorted({n.split("/")[0] for n in rz.namelist()[:200]})
                 raise RuntimeError(f"PandaSet scene {sid} not found in archive! Top dirs sample: {sample_top}")
-            logger.info("Found %d files for PandaSet %s in remote archive.", len(names), sid)
-            for name in tqdm(names, desc=f"RangeExtract[{sid}]"):
-                rel = name[len("pandaset/"):] if name.startswith("pandaset/") else name
-                if rel.endswith("/"):
-                    continue
-                dst = raw_dir / rel
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                with rz.open(name) as src_f, open(dst, "wb") as dst_f:
-                    shutil.copyfileobj(src_f, dst_f)
+        logger.info("Found %d files for PandaSet %s in remote archive; downloading with 8 threads...", len(names), sid)
+
+        n_workers = 8
+        shards = [names[i::n_workers] for i in range(n_workers) if names[i::n_workers]]
+
+        def _extract_shard(shard_names: List[str]) -> int:
+            cnt = 0
+            with RemoteZip(url_full) as rz_w:
+                for name in shard_names:
+                    rel = name[len("pandaset/"):] if name.startswith("pandaset/") else name
+                    dst = raw_dir / rel
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    if dst.exists() and dst.stat().st_size > 0:
+                        cnt += 1
+                        continue
+                    with rz_w.open(name) as src_f, open(dst, "wb") as dst_f:
+                        shutil.copyfileobj(src_f, dst_f)
+                    cnt += 1
+            return cnt
+
+        t_dl = time.time()
+        with ThreadPoolExecutor(max_workers=len(shards)) as ex:
+            total_ok = sum(ex.map(_extract_shard, shards))
+        logger.info("Extracted %d/%d files for PandaSet %s in %.1fs", total_ok, len(names), sid, time.time() - t_dl)
 
     # Preprocess raw -> DriveStudio processed (images, lidar, calib, pose, dynamic_masks, instances)
     if not (proc_scene / "instances" / "instances_info.json").exists():
         ps_dk = work_dir / "third_party" / "pandaset-devkit"
         if not ps_dk.exists():
             subprocess.run(["git", "clone", "--depth", "1", "https://github.com/ziyc/pandaset-devkit.git", str(ps_dk)], check=True)
-        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--no-deps", "-e", str(ps_dk / "python")], check=True)
         subprocess.run([sys.executable, "-m", "pip", "install", "-q", "transforms3d", "pandas", "pyarrow"], check=True)
 
-        split_f = ps_base / f"split_{sid}.txt"
-        split_f.write_text(f"{scene_id},0,-1\n")
+        # Invoke PandaSetProcessor via `python -c` with pandaset-devkit/python FIRST on PYTHONPATH
+        # (running `python datasets/preprocess.py` puts `drivestudio/datasets/` on sys.path[0],
+        #  which shadows the real `pandaset` package with the namespace dir `datasets/pandaset/`!)
         env = os.environ.copy()
-        env["PYTHONPATH"] = str(drivestudio_root)
-        cmd = [
-            sys.executable, str(drivestudio_root / "datasets" / "preprocess.py"),
-            "--data_root", str(raw_dir),
-            "--target_dir", str(proc_dir),
-            "--dataset", "pandaset",
-            "--split_file", str(split_f),
-            "--workers", "4",
-            "--process_keys", "images", "lidar", "calib", "pose", "dynamic_masks", "objects",
-        ]
-        logger.info("Running DriveStudio PandaSet preprocess: %s", " ".join(cmd))
-        subprocess.run(cmd, check=True, env=env)
+        ps_py = str(ps_dk / "python")
+        env["PYTHONPATH"] = f"{ps_py}:{drivestudio_root}"
+        code = (
+            "import pandaset; "
+            "from pandaset import DataSet, geometry; "
+            "print('PANDASET_PKG_OK:', pandaset.__file__); "
+            "from datasets.pandaset.pandaset_preprocess import PandaSetProcessor; "
+            f"p = PandaSetProcessor(load_dir={str(raw_dir)!r}, save_dir={str(proc_dir)!r}, "
+            "process_keys=['images', 'lidar', 'calib', 'pose', 'dynamic_masks', 'objects'], "
+            f"process_id_list=[{sid!r}], workers=4); "
+            "p.convert()"
+        )
+        logger.info("Running DriveStudio PandaSetProcessor for scene %s...", sid)
+        subprocess.run([sys.executable, "-c", code], check=True, env=env, cwd=str(drivestudio_root))
 
     # Extract sky_masks & fine_dynamic_masks via SegFormer-B5 if missing
     if not (proc_scene / "sky_masks").exists() or not any((proc_scene / "sky_masks").glob("*.png")):
@@ -489,7 +515,7 @@ def run_offline_omnire_scene(
         )
 
     gent_rgbs, gent_deps, gent_alps = render_custom_trajectory(
-        trainer, gent_c2w, K_ge, nt_hi, 1280, 720, device, desc=f"GentleChase-{dataset_name}[{scene_idx:03d}]"
+        trainer, gent_c2w, K_ge, nt_hi, 1280, 720, device, num_ts=num_ts, desc=f"GentleChase-{dataset_name}[{scene_idx:03d}]"
     )
     save_video_and_keyframes(gent_rgbs, output_dir / "gentle_chase.mp4", kf_dir, "gentle_chase", fps=30)
 
@@ -497,7 +523,7 @@ def run_offline_omnire_scene(
     if orig_near is not None:
         trainer.render_cfg.near_plane = 2.6
     elev_rgbs, elev_deps, elev_alps = render_custom_trajectory(
-        trainer, elev_c2w, K_ch, nt_hi, 1280, 720, device, desc=f"ElevatedChase-{dataset_name}[{scene_idx:03d}]"
+        trainer, elev_c2w, K_ch, nt_hi, 1280, 720, device, num_ts=num_ts, desc=f"ElevatedChase-{dataset_name}[{scene_idx:03d}]"
     )
     if orig_near is not None:
         trainer.render_cfg.near_plane = orig_near
