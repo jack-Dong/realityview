@@ -409,6 +409,11 @@ def run_offline_omnire_scene(
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     output_dir.mkdir(parents=True, exist_ok=True)
+    metrics_p = output_dir / "metrics.json"
+    if metrics_p.exists() and (output_dir / "elevated_chase.mp4").exists() and (output_dir / "front_cam.mp4").exists():
+        logger.info("Scene %s/%03d already complete at %s -> reusing cached outputs!", dataset_name, scene_idx, output_dir)
+        return json.loads(metrics_p.read_text())
+
     kf_dir = output_dir / "keyframes"
     kf_dir.mkdir(exist_ok=True)
 
@@ -430,7 +435,7 @@ def run_offline_omnire_scene(
     cfg.trainer.gaussian_ctrl_general_cfg.stop_split_at = int(num_iters * 0.65)
     cfg.model.RigidNodes.ctrl.stop_split_at = int(num_iters * 0.70)
     cfg.model.DeformableNodes.ctrl.stop_split_at = int(num_iters * 0.70)
-    cfg.model.Background.init.from_lidar.num_samples = 800_000
+    cfg.model.Background.init.from_lidar.num_samples = 800_000 if downscale == 1 else 500_000
     cfg.log_dir = str(output_dir / "train_logs")
     os.makedirs(cfg.log_dir, exist_ok=True)
 
