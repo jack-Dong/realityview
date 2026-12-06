@@ -1,0 +1,23 @@
+{
+  "method": "Official DriveStudio / OmniRe Offline 4DGS (SH=3, AbsGS, OpacityReset, downscale=2, 15000 iters, ZERO TAA)",
+  "dataset": "pandaset",
+  "scene": "011",
+  "num_train_frames": 80,
+  "num_eval_10hz_frames": 80,
+  "num_render_30fps_frames": 238,
+  "num_iters": 15000,
+  "downscale": 2,
+  "train_time_sec": 3571.1,
+  "front_psnr": 24.682,
+  "front_ssim": 0.8179,
+  "elevated_chase": {
+    "chase_ground_alpha": 0.9948,
+    "mean_masked_hole_pct": 3.98,
+    "temporal_warp_l1_raw": 0.00749
+  },
+  "gentle_chase": {
+    "chase_ground_alpha": 0.9963,
+    "mean_masked_hole_pct": 4.32,
+    "temporal_warp_l1_raw": 0.00585
+  }
+}

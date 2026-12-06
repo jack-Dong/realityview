@@ -1,0 +1,140 @@
+[
+  {
+    "method": "Official DriveStudio / OmniRe Offline 4DGS (SH=3, AbsGS, OpacityReset, downscale=1, 20000 iters, ZERO TAA)",
+    "dataset": "pandaset",
+    "scene": "001",
+    "num_train_frames": 80,
+    "num_eval_10hz_frames": 80,
+    "num_render_30fps_frames": 238,
+    "num_iters": 20000,
+    "downscale": 1,
+    "train_time_sec": 7193.9,
+    "front_psnr": 27.174,
+    "front_ssim": 0.8151,
+    "elevated_chase": {
+      "chase_ground_alpha": 0.9983,
+      "mean_masked_hole_pct": 1.05,
+      "temporal_warp_l1_raw": 0.00766
+    },
+    "gentle_chase": {
+      "chase_ground_alpha": 0.9994,
+      "mean_masked_hole_pct": 0.89,
+      "temporal_warp_l1_raw": 0.00613
+    }
+  },
+  {
+    "method": "Official DriveStudio / OmniRe Offline 4DGS (SH=3, AbsGS, OpacityReset, downscale=2, 15000 iters, ZERO TAA)",
+    "dataset": "pandaset",
+    "scene": "002",
+    "num_train_frames": 80,
+    "num_eval_10hz_frames": 80,
+    "num_render_30fps_frames": 238,
+    "num_iters": 15000,
+    "downscale": 2,
+    "train_time_sec": 2710.0,
+    "front_psnr": 30.022,
+    "front_ssim": 0.8972,
+    "elevated_chase": {
+      "chase_ground_alpha": 0.9868,
+      "mean_masked_hole_pct": 3.03,
+      "temporal_warp_l1_raw": 0.00456
+    },
+    "gentle_chase": {
+      "chase_ground_alpha": 0.9929,
+      "mean_masked_hole_pct": 1.56,
+      "temporal_warp_l1_raw": 0.00387
+    }
+  },
+  {
+    "method": "Official DriveStudio / OmniRe Offline 4DGS (SH=3, AbsGS, OpacityReset, downscale=2, 15000 iters, ZERO TAA)",
+    "dataset": "pandaset",
+    "scene": "011",
+    "num_train_frames": 80,
+    "num_eval_10hz_frames": 80,
+    "num_render_30fps_frames": 238,
+    "num_iters": 15000,
+    "downscale": 2,
+    "train_time_sec": 3571.1,
+    "front_psnr": 24.682,
+    "front_ssim": 0.8179,
+    "elevated_chase": {
+      "chase_ground_alpha": 0.9948,
+      "mean_masked_hole_pct": 3.98,
+      "temporal_warp_l1_raw": 0.00749
+    },
+    "gentle_chase": {
+      "chase_ground_alpha": 0.9963,
+      "mean_masked_hole_pct": 4.32,
+      "temporal_warp_l1_raw": 0.00585
+    }
+  },
+  {
+    "method": "Official DriveStudio / OmniRe Offline 4DGS (SH=3, AbsGS, OpacityReset, downscale=2, 10000 iters, ZERO TAA)",
+    "dataset": "nuscenes",
+    "scene": "000",
+    "num_train_frames": 106,
+    "num_eval_10hz_frames": 81,
+    "num_render_30fps_frames": 241,
+    "num_iters": 10000,
+    "downscale": 2,
+    "train_time_sec": 1634.4,
+    "front_psnr": 25.18,
+    "front_ssim": 0.8265,
+    "elevated_chase": {
+      "chase_ground_alpha": 0.9998,
+      "mean_masked_hole_pct": 0.07,
+      "temporal_warp_l1_raw": 0.00476
+    },
+    "gentle_chase": {
+      "chase_ground_alpha": 0.9998,
+      "mean_masked_hole_pct": 0.19,
+      "temporal_warp_l1_raw": 0.00442
+    }
+  },
+  {
+    "method": "Official DriveStudio / OmniRe Offline 4DGS (SH=3, AbsGS, OpacityReset, downscale=2, 10000 iters, ZERO TAA)",
+    "dataset": "nuscenes",
+    "scene": "001",
+    "num_train_frames": 106,
+    "num_eval_10hz_frames": 81,
+    "num_render_30fps_frames": 238,
+    "num_iters": 10000,
+    "downscale": 2,
+    "train_time_sec": 1362.9,
+    "front_psnr": 28.063,
+    "front_ssim": 0.8775,
+    "elevated_chase": {
+      "chase_ground_alpha": 0.9999,
+      "mean_masked_hole_pct": 0.28,
+      "temporal_warp_l1_raw": 0.00511
+    },
+    "gentle_chase": {
+      "chase_ground_alpha": 0.9998,
+      "mean_masked_hole_pct": 0.33,
+      "temporal_warp_l1_raw": 0.0056
+    }
+  },
+  {
+    "method": "Official DriveStudio / OmniRe Offline 4DGS (SH=3, AbsGS, OpacityReset, downscale=2, 10000 iters, ZERO TAA)",
+    "dataset": "nuscenes",
+    "scene": "005",
+    "num_train_frames": 106,
+    "num_eval_10hz_frames": 81,
+    "num_render_30fps_frames": 241,
+    "num_iters": 10000,
+    "downscale": 2,
+    "train_time_sec": 1248.6,
+    "front_psnr": 23.27,
+    "front_ssim": 0.7076,
+    "elevated_chase": {
+      "chase_ground_alpha": 0.9998,
+      "mean_masked_hole_pct": 0.36,
+      "temporal_warp_l1_raw": 0.00977
+    },
+    "gentle_chase": {
+      "chase_ground_alpha": 0.9998,
+      "mean_masked_hole_pct": 0.71,
+      "temporal_warp_l1_raw": 0.01001
+    }
+  }
+]
