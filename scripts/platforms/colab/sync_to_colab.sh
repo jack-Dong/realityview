@@ -3,7 +3,7 @@
 set -euo pipefail
 
 SESSION="${1:-rv4d}"
-ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT_DIR="$(cd "$(dirname "$0")/../../.." && pwd)"
 TMP_TAR="/tmp/realityview_code.tar.gz"
 
 tar -czf "$TMP_TAR" -C "$ROOT_DIR" src configs scripts

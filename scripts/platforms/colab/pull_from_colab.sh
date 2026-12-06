@@ -3,7 +3,7 @@
 set -euo pipefail
 
 SESSION="${1:-rv4d}"
-ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT_DIR="$(cd "$(dirname "$0")/../../.." && pwd)"
 LOCAL_TAR="/tmp/realityview_results.tar.gz"
 
 cat << 'EOF' | colab exec -s "$SESSION" --timeout 300
