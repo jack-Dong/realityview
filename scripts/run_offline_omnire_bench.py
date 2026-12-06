@@ -198,62 +198,36 @@ def render_custom_trajectory(
 
 
 def prepare_pandaset_scene(work_dir: Path, drivestudio_root: Path, scene_id: int = 1) -> Path:
-    """Download & preprocess 1 PandaSet scene (1080p 6V + 64-beam LiDAR) with zero login required."""
+    """Download & preprocess 1 PandaSet scene (1080p 6V + 64-beam LiDAR) via HTTP Range from georghess/pandaset."""
     sid = f"{scene_id:03d}"
     ps_base = work_dir / "data" / "pandaset"
     raw_dir = ps_base / "raw"
     proc_dir = ps_base / "processed"
     proc_scene = proc_dir / sid
 
-    if (proc_scene / "images").exists() and (proc_scene / "sky_masks").exists() and (proc_scene / "lidar").exists():
+    if (
+        (proc_scene / "images").exists()
+        and (proc_scene / "sky_masks").exists()
+        and (proc_scene / "lidar").exists()
+        and (proc_scene / "instances" / "instances_info.json").exists()
+    ):
         logger.info("PandaSet scene %s already prepared at %s", sid, proc_scene)
         return proc_dir
 
     raw_dir.mkdir(parents=True, exist_ok=True)
     proc_dir.mkdir(parents=True, exist_ok=True)
 
-    # Try 1: Fast single-scene zip (703 MB) from HuggingFace `haozhanglife/pandaset_streetcrafter`
-    got_scene = False
-    if scene_id == 1:
-        zip_p = ps_base / "001_sc.zip"
-        url_sc = "https://huggingface.co/datasets/haozhanglife/pandaset_streetcrafter/resolve/main/001.zip"
-        logger.info("Downloading PandaSet scene 001 (703 MB) from HuggingFace...")
-        r = subprocess.run(["curl", "-L", "-f", "-s", "-o", str(zip_p), url_sc])
-        if r.returncode == 0 and zip_p.exists() and zip_p.stat().st_size > 100_000_000:
-            extract_tmp = ps_base / "tmp_001"
-            if extract_tmp.exists():
-                shutil.rmtree(extract_tmp)
-            extract_tmp.mkdir(parents=True, exist_ok=True)
-            with zipfile.ZipFile(zip_p, "r") as zf:
-                zf.extractall(extract_tmp)
-            zip_p.unlink(missing_ok=True)
-            # Detect whether already DriveStudio-preprocessed OR raw PandaSet
-            cand_dirs = [extract_tmp, extract_tmp / "001"]
-            for cd in cand_dirs:
-                if (cd / "images").exists() and (cd / "extrinsics").exists() and (cd / "lidar").exists():
-                    if proc_scene.exists():
-                        shutil.rmtree(proc_scene)
-                    shutil.move(str(cd), str(proc_scene))
-                    logger.info("Detected pre-processed DriveStudio PandaSet 001 -> %s", proc_scene)
-                    got_scene = True
-                    break
-                if (cd / "camera").exists() and (cd / "lidar").exists():
-                    if (raw_dir / sid).exists():
-                        shutil.rmtree(raw_dir / sid)
-                    shutil.move(str(cd), str(raw_dir / sid))
-                    logger.info("Detected raw PandaSet 001 -> %s", raw_dir / sid)
-                    got_scene = True
-                    break
-            shutil.rmtree(extract_tmp, ignore_errors=True)
-
-    # Try 2: HTTP Range partial extract of ONLY scene `sid` from `georghess/pandaset`
-    if not got_scene and not (raw_dir / sid).exists():
+    # Extract ONLY scene `sid` (~400 MB) via HTTP Range (remotezip) from official HuggingFace mirror georghess/pandaset
+    if not (raw_dir / sid / "camera").exists():
         logger.info("Extracting ONLY PandaSet scene %s via HTTP Range (remotezip) from georghess/pandaset...", sid)
         subprocess.run([sys.executable, "-m", "pip", "install", "-q", "remotezip"], check=True)
         from remotezip import RemoteZip
         url_full = "https://huggingface.co/datasets/georghess/pandaset/resolve/main/pandaset.zip"
         with RemoteZip(url_full) as rz:
             names = [n for n in rz.namelist() if n.startswith(f"{sid}/") or n.startswith(f"pandaset/{sid}/")]
+            if not names:
+                sample_top = sorted({n.split("/")[0] for n in rz.namelist()[:200]})
+                raise RuntimeError(f"PandaSet scene {sid} not found in archive! Top dirs sample: {sample_top}")
             logger.info("Found %d files for PandaSet %s in remote archive.", len(names), sid)
             for name in tqdm(names, desc=f"RangeExtract[{sid}]"):
                 rel = name[len("pandaset/"):] if name.startswith("pandaset/") else name
@@ -264,16 +238,15 @@ def prepare_pandaset_scene(work_dir: Path, drivestudio_root: Path, scene_id: int
                 with rz.open(name) as src_f, open(dst, "wb") as dst_f:
                     shutil.copyfileobj(src_f, dst_f)
 
-    # Preprocess raw -> DriveStudio processed if needed
-    if not (proc_scene / "images").exists():
-        # Install DriveStudio's modified pandaset-devkit
+    # Preprocess raw -> DriveStudio processed (images, lidar, calib, pose, dynamic_masks, instances)
+    if not (proc_scene / "instances" / "instances_info.json").exists():
         ps_dk = work_dir / "third_party" / "pandaset-devkit"
         if not ps_dk.exists():
             subprocess.run(["git", "clone", "--depth", "1", "https://github.com/ziyc/pandaset-devkit.git", str(ps_dk)], check=True)
         subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--no-deps", "-e", str(ps_dk / "python")], check=True)
         subprocess.run([sys.executable, "-m", "pip", "install", "-q", "transforms3d", "pandas", "pyarrow"], check=True)
 
-        split_f = ps_base / "split_one.txt"
+        split_f = ps_base / f"split_{sid}.txt"
         split_f.write_text(f"{scene_id},0,-1\n")
         env = os.environ.copy()
         env["PYTHONPATH"] = str(drivestudio_root)
