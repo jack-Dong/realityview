@@ -559,7 +559,7 @@ def run_offline_omnire_scene(
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--work_dir", type=Path, default=Path("/content/realityview"))
-    ap.add_argument("--pandaset_scene", type=int, default=1)
+    ap.add_argument("--pandaset_scenes", type=int, nargs="+", default=[1, 2, 11])
     ap.add_argument("--nuscenes_scenes", type=int, nargs="+", default=[0, 1, 5])
     ap.add_argument("--num_iters", type=int, default=20000)
     ap.add_argument("--downscale", type=int, default=1)
@@ -575,21 +575,22 @@ def main() -> None:
     all_metrics = []
 
     if not args.skip_pandaset:
-        ps_proc = prepare_pandaset_scene(w, ds_root, scene_id=args.pandaset_scene)
-        m_ps = run_offline_omnire_scene(
-            dataset_name="pandaset",
-            scene_idx=args.pandaset_scene,
-            processed_dir=ps_proc,
-            drivestudio_root=ds_root,
-            base_cfg_file=base_cfg,
-            output_dir=out_root / f"pandaset_{args.pandaset_scene:03d}",
-            num_iters=args.num_iters,
-            downscale=args.downscale,
-            start_timestep=0,
-            end_timestep=-1,
-            eval_start_offset=0,
-        )
-        all_metrics.append(m_ps)
+        for ps_id in args.pandaset_scenes:
+            ps_proc = prepare_pandaset_scene(w, ds_root, scene_id=ps_id)
+            m_ps = run_offline_omnire_scene(
+                dataset_name="pandaset",
+                scene_idx=ps_id,
+                processed_dir=ps_proc,
+                drivestudio_root=ds_root,
+                base_cfg_file=base_cfg,
+                output_dir=out_root / f"pandaset_{ps_id:03d}",
+                num_iters=args.num_iters,
+                downscale=args.downscale,
+                start_timestep=0,
+                end_timestep=-1,
+                eval_start_offset=0,
+            )
+            all_metrics.append(m_ps)
 
     if not args.skip_nuscenes:
         raw_dir = w / "data" / "nuscenes" / "raw"
