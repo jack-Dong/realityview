@@ -1,0 +1,31 @@
+{
+  "scene": "011",
+  "num_frames": 201,
+  "wan_strength": 0.34,
+  "wan_res": "832x480",
+  "baseline_v16_4dgs": {
+    "flow_warp_l1": 0.00695,
+    "hf_boiling_l1": 0.00291,
+    "laplacian_sharpness": 164.98,
+    "psnr_vs_4dgs": Infinity,
+    "ssim_vs_4dgs": 1.0
+  },
+  "route_b_difix3d_plus": {
+    "flow_warp_l1": 0.01221,
+    "hf_boiling_l1": 0.00415,
+    "laplacian_sharpness": 125.67,
+    "psnr_vs_4dgs": 27.678,
+    "ssim_vs_4dgs": 0.9229,
+    "infer_time_sec": 177.88,
+    "fps": 1.13
+  },
+  "route_a_wan21_video_diffusion": {
+    "flow_warp_l1": 0.00672,
+    "hf_boiling_l1": 0.00247,
+    "laplacian_sharpness": 54.55,
+    "psnr_vs_4dgs": 23.811,
+    "ssim_vs_4dgs": 0.7614,
+    "infer_time_sec": 174.41,
+    "fps": 1.15
+  }
+}

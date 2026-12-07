@@ -1,0 +1,103 @@
+[
+  {
+    "scene": "001",
+    "num_frames": 201,
+    "wan_strength": 0.34,
+    "wan_res": "832x480",
+    "baseline_v16_4dgs": {
+      "flow_warp_l1": 0.00605,
+      "hf_boiling_l1": 0.00258,
+      "laplacian_sharpness": 100.08,
+      "psnr_vs_4dgs": Infinity,
+      "ssim_vs_4dgs": 1.0
+    },
+    "route_b_difix3d_plus": {
+      "flow_warp_l1": 0.01122,
+      "hf_boiling_l1": 0.00368,
+      "laplacian_sharpness": 76.9,
+      "psnr_vs_4dgs": 30.225,
+      "ssim_vs_4dgs": 0.9437,
+      "infer_time_sec": 178.86,
+      "fps": 1.12
+    },
+    "route_a_wan21_video_diffusion": {
+      "flow_warp_l1": 0.00696,
+      "hf_boiling_l1": 0.0023,
+      "laplacian_sharpness": 30.44,
+      "psnr_vs_4dgs": 25.288,
+      "ssim_vs_4dgs": 0.761,
+      "infer_time_sec": 180.52,
+      "fps": 1.11
+    },
+    "route_a_wan21_fused_car_bonus": {
+      "flow_warp_l1": 0.0068,
+      "hf_boiling_l1": 0.0023,
+      "laplacian_sharpness": 34.06,
+      "psnr_vs_4dgs": 26.004,
+      "ssim_vs_4dgs": 0.7773,
+      "infer_time_sec": 149.23
+    }
+  },
+  {
+    "scene": "002",
+    "num_frames": 201,
+    "wan_strength": 0.34,
+    "wan_res": "832x480",
+    "baseline_v16_4dgs": {
+      "flow_warp_l1": 0.00535,
+      "hf_boiling_l1": 0.00243,
+      "laplacian_sharpness": 220.65,
+      "psnr_vs_4dgs": Infinity,
+      "ssim_vs_4dgs": 1.0
+    },
+    "route_b_difix3d_plus": {
+      "flow_warp_l1": 0.01225,
+      "hf_boiling_l1": 0.00457,
+      "laplacian_sharpness": 218.74,
+      "psnr_vs_4dgs": 23.643,
+      "ssim_vs_4dgs": 0.8465,
+      "infer_time_sec": 178.26,
+      "fps": 1.13
+    },
+    "route_a_wan21_video_diffusion": {
+      "flow_warp_l1": 0.00553,
+      "hf_boiling_l1": 0.00225,
+      "laplacian_sharpness": 72.51,
+      "psnr_vs_4dgs": 23.394,
+      "ssim_vs_4dgs": 0.7299,
+      "infer_time_sec": 174.79,
+      "fps": 1.15
+    }
+  },
+  {
+    "scene": "011",
+    "num_frames": 201,
+    "wan_strength": 0.34,
+    "wan_res": "832x480",
+    "baseline_v16_4dgs": {
+      "flow_warp_l1": 0.00695,
+      "hf_boiling_l1": 0.00291,
+      "laplacian_sharpness": 164.98,
+      "psnr_vs_4dgs": Infinity,
+      "ssim_vs_4dgs": 1.0
+    },
+    "route_b_difix3d_plus": {
+      "flow_warp_l1": 0.01221,
+      "hf_boiling_l1": 0.00415,
+      "laplacian_sharpness": 125.67,
+      "psnr_vs_4dgs": 27.678,
+      "ssim_vs_4dgs": 0.9229,
+      "infer_time_sec": 177.88,
+      "fps": 1.13
+    },
+    "route_a_wan21_video_diffusion": {
+      "flow_warp_l1": 0.00672,
+      "hf_boiling_l1": 0.00247,
+      "laplacian_sharpness": 54.55,
+      "psnr_vs_4dgs": 23.811,
+      "ssim_vs_4dgs": 0.7614,
+      "infer_time_sec": 174.41,
+      "fps": 1.15
+    }
+  }
+]
