@@ -8,6 +8,10 @@ outputs/**/*.mp4
 outputs/**/*.png
 outputs/**/*.jpg
 outputs/**/*.npy
+!outputs/final_showcase/
+!outputs/final_showcase/*.gif
+!outputs/final_showcase/*.mp4
+!outputs/final_showcase/*.png
 *.tar.gz
 *.pth
 *.pt

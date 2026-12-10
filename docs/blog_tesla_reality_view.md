@@ -42,8 +42,8 @@
 
 看看早期前馈 DGGT 和卷完 15 版的因果在线 4DGS 同框动图，差距简直不是一个物种：
 
-![v1 前馈流式 DGGT vs v15 因果在线 4DGS](blog_assets/gif1_dggt_vs_online_4dgs.gif)
-*(注：若平台支持视频直放，可替换为同目录轻量 MP4：`gif1_dggt_vs_online_4dgs.mp4`)*
+![v1 前馈流式 DGGT vs v15 因果在线 4DGS](../outputs/final_showcase/gif1_dggt_vs_online_4dgs.gif)
+*(注：若平台支持视频直放，可替换为同目录轻量 MP4：`outputs/final_showcase/gif1_dggt_vs_online_4dgs.mp4`)*
 
 但肉眼逐帧复查视频时，我发现了两个靠调参怎么都绕不开的尴尬事：
 
@@ -54,7 +54,7 @@
 
 结果渲染出来的那一刻，我差点在屏幕前喊出来：
 
-![nuScenes vs PandaSet 1080p + 64线 LiDAR 画质对比](blog_assets/gif2_nuscenes_vs_pandaset_hd.gif)
+![nuScenes vs PandaSet 1080p + 64线 LiDAR 画质对比](../outputs/final_showcase/gif2_nuscenes_vs_pandaset_hd.gif)
 
 左边是 nuScenes（32 线稀疏点云 + 压缩感很强的原图），右边是 PandaSet（1080p + 64 线高密点云）。**同样都是在线 4DGS，换了高清输入之后，路上的红色普锐斯、黄黑出租车、树叶纹理和红绿灯直接跨了一个代差！**
 
@@ -72,7 +72,7 @@
 
 不用我多解释，直接看下面这张同步动图——**上半截是原轨迹前视（左真右假），下半截是同一个 4DGS 模型拉高视角后的追尾画面**：
 
-![同场景原轨迹前视 vs 第三人称追尾视角空洞对比](blog_assets/gif3_front_vs_chase_holes.gif)
+![同场景原轨迹前视 vs 第三人称追尾视角空洞对比](../outputs/final_showcase/gif3_front_vs_chase_holes.gif)
 
 上半截连车牌和砖缝都能以假乱真；下半截一抬高视角，车屁股正下方的路面、路边停放车辆的背侧、还有建筑高层边缘，立刻糊成一坨灰绿色的马赛克和空洞。哪怕在高清 1080p + 64 线 LiDAR 的 PandaSet 002 上，在线 `v16` 追尾视角的车底盲区空洞率依然高达 **`9.64%`**。
 
@@ -101,11 +101,11 @@
 
 别看截图，直接看动图（PandaSet 002 同步四宫格对比，看车底路面、右侧停放车辆和树叶）：
 
-![PandaSet 002 四宫格：4DGS vs Difix3D+ vs Wan2.1 动图对比](blog_assets/gif4_wan21_vs_difix_2x2.gif)
+![PandaSet 002 四宫格：4DGS vs Difix3D+ vs Wan2.1 动图对比](../outputs/final_showcase/gif4_wan21_vs_difix_2x2.gif)
 
 再拉近看一段 PandaSet 011（红绿灯、斑马线、`Brannan` 路牌和右下角经过的红车），**Route B vs Route A** 的撕裂感更扎眼：
 
-![PandaSet 011 Route B Difix3D+ vs Route A Wan2.1 细节动态对比](blog_assets/gif5_difix_flicker_vs_wan21_blur.gif)
+![PandaSet 011 Route B Difix3D+ vs Route A Wan2.1 细节动态对比](../outputs/final_showcase/gif5_difix_flicker_vs_wan21_blur.gif)
 
 你只要盯着动图看 3 秒，就能体会到我当时的绝望——这俩开源方案精准地踩进了**「清晰度 vs 时序一致性」的死胡同**：
 
@@ -131,7 +131,7 @@
 
 整个系统拆成「云端离线」和「车端在线」两套完全不同的打法，我专门画了张架构图，一眼就能看明白：
 
-![Tesla FSD v15 Reality View 双阶段核心架构图](blog_assets/tesla_fsd_v15_architecture.png)
+![Tesla FSD v15 Reality View 双阶段核心架构图](../outputs/final_showcase/tesla_fsd_v15_architecture.png)
 
 看完这张图，之前所有的困惑瞬间全解开了：
 
