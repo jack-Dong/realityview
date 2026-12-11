@@ -413,7 +413,7 @@ def save_6beat_storyboard(frames: List[np.ndarray], tags: List[str], out_jpg: Pa
     cv2.imwrite(str(out_jpg), cv2.cvtColor(grid, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 92])
 
 
-def run_stage_4dgs(scene_id: int, work_dir: Path, out_root: Path, num_iters: int) -> None:
+def run_stage_4dgs(scene_id: int, work_dir: Path, out_root: Path, num_iters: int, downscale: int = 2) -> None:
     sid = f"{scene_id:03d}"
     sdir = out_root / sid
     sdir.mkdir(parents=True, exist_ok=True)
@@ -454,13 +454,13 @@ def run_stage_4dgs(scene_id: int, work_dir: Path, out_root: Path, num_iters: int
     cfg.data.start_timestep = 0
     cfg.data.end_timestep = -1
     cfg.data.pixel_source.load_smpl = False
-    cfg.data.pixel_source.downscale_when_loading = [1] * 6
+    cfg.data.pixel_source.downscale_when_loading = [downscale] * 6
     cfg.trainer.optim.num_iters = num_iters
     cfg.trainer.render.antialiased = True
     cfg.trainer.gaussian_ctrl_general_cfg.stop_split_at = int(num_iters * 0.65)
     cfg.model.RigidNodes.ctrl.stop_split_at = int(num_iters * 0.70)
     cfg.model.DeformableNodes.ctrl.stop_split_at = int(num_iters * 0.70)
-    cfg.model.Background.init.from_lidar.num_samples = 700_000
+    cfg.model.Background.init.from_lidar.num_samples = 700_000 if downscale == 1 else 450_000
     omnire_dir = sdir / "omnire_model"
     cfg.log_dir = str(omnire_dir / "train_logs")
     os.makedirs(cfg.log_dir, exist_ok=True)
@@ -804,7 +804,8 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--scene", type=int, default=1)
     ap.add_argument("--stage", choices=["all", "4dgs", "spvc"], default="all")
-    ap.add_argument("--iters", type=int, default=15000)
+    ap.add_argument("--iters", type=int, default=8000)
+    ap.add_argument("--downscale", type=int, default=2)
     ap.add_argument("--steps", type=int, default=25)
     ap.add_argument("--work-dir", type=Path, default=Path("/workspace/realityview"))
     ap.add_argument("--out-dir", type=Path, default=Path("/workspace/exp_out/cinematic_orbit360"))
@@ -812,7 +813,7 @@ def main() -> None:
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     if args.stage in ("all", "4dgs"):
-        run_stage_4dgs(args.scene, args.work_dir, args.out_dir, args.iters)
+        run_stage_4dgs(args.scene, args.work_dir, args.out_dir, args.iters, args.downscale)
     if args.stage in ("all", "spvc"):
         run_stage_spvc(args.scene, args.out_dir, args.steps)
 
