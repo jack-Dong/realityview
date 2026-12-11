@@ -266,25 +266,37 @@ def render_surround_ref_from_processed(
     up_wds: np.ndarray,           # [3]
     W: int = SPVC_W,
     H: int = SPVC_H,
+    fallback_rgb: np.ndarray | None = None,
+    pitch_blend: float = 0.65,
 ) -> np.ndarray:
-    """Project all 6 real 1080p surround cameras along the level yaw direction of the orbit camera."""
-    fwd_w = orbit_c2w_wds[:3, 2].copy()
+    """Project all 6 real 1080p surround cameras along a pitch-matched orbit viewing direction.
+
+    Using `pitch_blend=0.65` aligns the real photographic reference toward the overhead camera's
+    downward pitch (preventing horizon-level sky/tall-building lift at 90/270 deg), while filling
+    any extreme lower-edge real-camera void cleanly from the dense 6-Cam 4DGS `fallback_rgb`.
+    """
+    fwd_orb = orbit_c2w_wds[:3, 2].copy()
+    fwd_orb /= max(float(np.linalg.norm(fwd_orb)), 1e-6)
     up_w = up_wds / max(float(np.linalg.norm(up_wds)), 1e-6)
-    fwd_h = fwd_w - float(np.dot(fwd_w, up_w)) * up_w
+    fwd_h = fwd_orb - float(np.dot(fwd_orb, up_w)) * up_w
     if np.linalg.norm(fwd_h) < 1e-4:
         fwd_h = cam_to_wds_f[0, :3, 2]
     fwd_h /= np.linalg.norm(fwd_h)
-    right_h = np.cross(fwd_h, up_w)
-    right_h /= np.linalg.norm(right_h)
-    down_h = np.cross(fwd_h, right_h)
-    down_h /= np.linalg.norm(down_h)
-    R_level = np.stack([right_h, down_h, fwd_h], axis=1)
+
+    # Blend between horizon-level forward and actual downward-pitched orbit forward
+    fwd_ref = (1.0 - pitch_blend) * fwd_h + pitch_blend * fwd_orb
+    fwd_ref /= max(float(np.linalg.norm(fwd_ref)), 1e-6)
+    right_ref = np.cross(fwd_ref, up_w)
+    right_ref /= max(float(np.linalg.norm(right_ref)), 1e-6)
+    down_ref = np.cross(fwd_ref, right_ref)
+    down_ref /= max(float(np.linalg.norm(down_ref)), 1e-6)
+    R_ref = np.stack([right_ref, down_ref, fwd_ref], axis=1)
 
     yy, xx = np.mgrid[0:H, 0:W].astype(np.float64)
     K_inv = np.linalg.inv(K_orbit)
     rays_c = np.stack([xx, yy, np.ones_like(xx)], axis=-1) @ K_inv.T
     rays_c /= np.linalg.norm(rays_c, axis=-1, keepdims=True)
-    rays_w = rays_c @ R_level.T
+    rays_w = rays_c @ R_ref.T
 
     acc = np.zeros((H, W, 3), dtype=np.float32)
     wsum = np.zeros((H, W, 1), dtype=np.float32)
@@ -314,7 +326,13 @@ def render_surround_ref_from_processed(
         acc += sampled * w[..., None]
         wsum += w[..., None]
 
-    out = np.where(wsum > 1e-4, acc / np.maximum(wsum, 1e-4), 70.0)
+    if fallback_rgb is not None:
+        fb = fallback_rgb.astype(np.float32)
+        real_cov = np.clip(wsum / 0.15, 0.0, 1.0)
+        real_col = acc / np.maximum(wsum, 1e-4)
+        out = real_cov * real_col + (1.0 - real_cov) * fb
+    else:
+        out = np.where(wsum > 1e-4, acc / np.maximum(wsum, 1e-4), 70.0)
     return np.clip(out, 0, 255).round().astype(np.uint8)
 
 
@@ -603,7 +621,8 @@ def run_stage_4dgs(scene_id: int, work_dir: Path, out_root: Path, num_iters: int
     for i in tqdm(range(N_SPVC), desc=f"SurroundRef[{sid}]"):
         t_near = int(np.clip(round(nt_sp[i] * (num_ts - 1)), 0, num_ts - 1))
         rf = render_surround_ref_from_processed(
-            proc_scene, t_near, cam_to_wds_raw[t_near], cam_Ks, c2w_sp[i], K_sp, ego_sp[i, :3, 2], SPVC_W, SPVC_H
+            proc_scene, t_near, cam_to_wds_raw[t_near], cam_Ks, c2w_sp[i], K_sp, ego_sp[i, :3, 2], SPVC_W, SPVC_H,
+            fallback_rgb=ctrl_sp[i], pitch_blend=0.65,
         )
         ref_sp.append(rf)
 
@@ -631,7 +650,7 @@ def run_stage_4dgs(scene_id: int, work_dir: Path, out_root: Path, num_iters: int
     logger.info("=== STAGE 4DGS COMPLETE FOR PANDASET %s ===", sid)
 
 
-def run_stage_spvc(scene_id: int, out_root: Path, steps: int = 25) -> None:
+def run_stage_spvc_batch(scene_ids: List[int], out_root: Path, steps: int = 25) -> None:
     os.environ["DIFFSYNTH_MODEL_BASE_PATH"] = "/workspace/models"
     os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
@@ -641,12 +660,12 @@ def run_stage_spvc(scene_id: int, out_root: Path, steps: int = 25) -> None:
     from diffsynth.pipelines.wan_video import WanVideoPipeline
     from diffsynth.utils.data import VideoData, save_video
 
-    sid = f"{scene_id:03d}"
-    sdir = out_root / sid
-    assert (sdir / "cinematic_meta.npz").exists(), f"Missing Stage 4DGS outputs in {sdir}"
+    for scene_id in scene_ids:
+        sdir = out_root / f"{scene_id:03d}"
+        assert (sdir / "cinematic_meta.npz").exists(), f"Missing Stage 4DGS outputs in {sdir}"
 
     t_load = time.time()
-    logger.info("Loading SPVC Wan2.2-Fun-A14B-Control with FP8 CPU offload...")
+    logger.info("Loading SPVC Wan2.2-Fun-A14B-Control ONCE for scenes %s with FP8 CPU offload...", scene_ids)
     vram_fp8 = {
         "offload_dtype": torch.float8_e4m3fn,
         "offload_device": "cpu",
@@ -700,111 +719,111 @@ def run_stage_spvc(scene_id: int, out_root: Path, steps: int = 25) -> None:
     torch.cuda.empty_cache()
     logger.info("SPVC READY in %.1fs", time.time() - t_load)
 
-    for w_idx, st in enumerate(WIN_STARTS):
-        w_out = sdir / f"win{w_idx}_spvc.mp4"
-        if w_out.exists():
-            logger.info("[Win %d/4] Already exists, skipping.", w_idx + 1)
-            continue
-        t0 = time.time()
-        logger.info("[Win %d/4] Running SPVC frames [%d..%d]...", w_idx + 1, st, st + WIN_LEN - 1)
-        ctrl_pil = [VideoData(str(sdir / f"win{w_idx}_ctrl.mp4"), height=SPVC_H, width=SPVC_W)[i] for i in range(WIN_LEN)]
-        ref_pil = [VideoData(str(sdir / f"win{w_idx}_ref.mp4"), height=SPVC_H, width=SPVC_W)[i] for i in range(WIN_LEN)]
-        with torch.inference_mode():
-            vid = pipe(
-                prompt=DEFAULT_PROMPT,
-                negative_prompt=DEFAULT_NEGATIVE_PROMPT,
-                control_video=ctrl_pil,
-                reference_video=ref_pil,
-                height=SPVC_H,
-                width=SPVC_W,
-                num_frames=WIN_LEN,
-                cfg_scale=5.0,
-                switch_DiT_boundary=0.875,
-                num_inference_steps=steps,
-                sigma_shift=5.0,
-                seed=1,
-                tiled=True,
-                tile_size=(30, 52),
-                tile_stride=(15, 26),
+    tesla_mesh = build_tesla_model3_mesh()
+    K_hd = build_intrinsics(HD_W, HD_H, fov_deg=FOV_X_DEG)
+
+    for s_idx, scene_id in enumerate(scene_ids, 1):
+        sid = f"{scene_id:03d}"
+        sdir = out_root / sid
+        for w_idx, st in enumerate(WIN_STARTS):
+            w_out = sdir / f"win{w_idx}_spvc.mp4"
+            if w_out.exists():
+                logger.info("[%s Win %d/4] Already exists, skipping.", sid, w_idx + 1)
+                continue
+            t0 = time.time()
+            logger.info("[Scene %s (%d/%d) | Win %d/4] Running SPVC frames [%d..%d]...", sid, s_idx, len(scene_ids), w_idx + 1, st, st + WIN_LEN - 1)
+            ctrl_pil = [VideoData(str(sdir / f"win{w_idx}_ctrl.mp4"), height=SPVC_H, width=SPVC_W)[i] for i in range(WIN_LEN)]
+            ref_pil = [VideoData(str(sdir / f"win{w_idx}_ref.mp4"), height=SPVC_H, width=SPVC_W)[i] for i in range(WIN_LEN)]
+            with torch.inference_mode():
+                vid = pipe(
+                    prompt=DEFAULT_PROMPT,
+                    negative_prompt=DEFAULT_NEGATIVE_PROMPT,
+                    control_video=ctrl_pil,
+                    reference_video=ref_pil,
+                    height=SPVC_H,
+                    width=SPVC_W,
+                    num_frames=WIN_LEN,
+                    cfg_scale=5.0,
+                    switch_DiT_boundary=0.875,
+                    num_inference_steps=steps,
+                    sigma_shift=5.0,
+                    seed=1,
+                    tiled=True,
+                    tile_size=(30, 52),
+                    tile_stride=(15, 26),
+                )
+            save_video(vid, str(w_out), fps=FPS_SPVC_BASE, quality=8)
+            gc.collect()
+            torch.cuda.empty_cache()
+            logger.info("  DONE %s Win %d/4 in %.1fs", sid, w_idx + 1, time.time() - t0)
+
+        # Stitch 4 overlapping 25-frame windows with smooth cosine crossfade!
+        wins = [read_rgb_video(sdir / f"win{w_idx}_spvc.mp4", (SPVC_W, SPVC_H)) for w_idx in range(len(WIN_STARTS))]
+        accum = np.zeros((N_SPVC, SPVC_H, SPVC_W, 3), dtype=np.float32)
+        wsum = np.zeros((N_SPVC, 1, 1, 1), dtype=np.float32)
+        for w_idx, st in enumerate(WIN_STARTS):
+            for j in range(WIN_LEN):
+                g_idx = st + j
+                wt = 1.0
+                if w_idx > 0 and j < 6:
+                    wt = min(wt, 0.5 * (1.0 - math.cos(math.pi * (j + 0.5) / 6.0)))
+                if w_idx < len(WIN_STARTS) - 1 and j >= WIN_LEN - 6:
+                    rem = WIN_LEN - 1 - j
+                    wt = min(wt, 0.5 * (1.0 - math.cos(math.pi * (rem + 0.5) / 6.0)))
+                accum[g_idx] += wins[w_idx][j].astype(np.float32) * wt
+                wsum[g_idx] += wt
+        stitched_81 = [np.clip(accum[i] / np.maximum(wsum[i], 1e-5), 0, 255).round().astype(np.uint8) for i in range(N_SPVC)]
+        write_h264(sdir / f"pandaset_{sid}_cinematic_spvc_world_10fps.mp4", stitched_81, fps=FPS_SPVC_BASE, crf=18)
+
+        logger.info("[%s] Running bidirectional DIS optical-flow 2x frame synthesis (81 -> 161 frames @ 20fps)...", sid)
+        spvc_161_lo = interpolate_dis_2x(stitched_81)
+        assert len(spvc_161_lo) == 2 * N_SPVC - 1
+
+        meta = np.load(sdir / "cinematic_meta.npz")
+        ego_sp2x = meta["ego_sp2x"]
+        c2w_sp2x = meta["c2w_sp2x"]
+        ca_sp2x = meta["ca_sp2x"]
+
+        spvc_161_hd_world: List[np.ndarray] = []
+        spvc_161_hd_rv: List[np.ndarray] = []
+        for i in tqdm(range(len(spvc_161_lo)), desc=f"PBR-Tesla-SPVC[{sid}]"):
+            w_hd = cv2.resize(spvc_161_lo[i], (HD_W, HD_H), interpolation=cv2.INTER_LANCZOS4)
+            spvc_161_hd_world.append(w_hd)
+            c = w_hd.copy()
+            w2c_wds = np.linalg.inv(c2w_sp2x[i])
+            rasterize_tesla_ego_car(c, ego_sp2x[i], w2c_wds, K_hd, tesla_mesh, ssaa=2, alpha_scale=float(ca_sp2x[i]))
+            spvc_161_hd_rv.append(c)
+
+        write_h264(sdir / f"pandaset_{sid}_cinematic_spvc_world.mp4", spvc_161_hd_world, fps=FPS_SPVC_OUT, crf=18)
+        write_h264(sdir / f"pandaset_{sid}_cinematic_spvc_rv.mp4", spvc_161_hd_rv, fps=FPS_SPVC_OUT, crf=17)
+        save_6beat_storyboard(spvc_161_hd_rv, [], out_root / f"pandaset_{sid}_cinematic_spvc_storyboard.jpg", f"4DGS+SPVC | {sid}")
+
+        d4_frames = read_rgb_video(sdir / f"pandaset_{sid}_cinematic_4dgs_rv.mp4", (800, 450))
+        n_sp = len(spvc_161_hd_rv)
+        sbs: List[np.ndarray] = []
+        for i in range(n_sp):
+            u = i / max(float(n_sp - 1), 1.0)
+            j4 = min(len(d4_frames) - 1, int(round(u * (len(d4_frames) - 1))))
+            _, _, deg, _, tag = eval_choreography(u)
+            left = add_banner(d4_frames[j4], f"Track 1: 6-Cam OmniRe 4DGS | {tag} ({int(round(deg)):3d} deg)")
+            right = add_banner(
+                cv2.resize(spvc_161_hd_rv[i], (800, 450), interpolation=cv2.INTER_AREA),
+                f"Track 2: 6-Cam 4DGS + SPVC | {tag} ({int(round(deg)):3d} deg)",
             )
-        save_video(vid, str(w_out), fps=FPS_SPVC_BASE, quality=8)
-        gc.collect()
-        torch.cuda.empty_cache()
-        logger.info("  DONE Win %d/4 in %.1fs", w_idx + 1, time.time() - t0)
+            sbs.append(np.concatenate([left, right], axis=1))
+        write_h264(out_root / f"pandaset_{sid}_cinematic_sbs.mp4", sbs, fps=FPS_SPVC_OUT, crf=18)
+        logger.info("=== ALL_CINEMATIC_ORBIT360_COMPLETE FOR PANDASET %s ===", sid)
 
     del pipe
     gc.collect()
     torch.cuda.empty_cache()
 
-    # Stitch 4 overlapping 25-frame windows with smooth cosine crossfade!
-    wins = [read_rgb_video(sdir / f"win{w_idx}_spvc.mp4", (SPVC_W, SPVC_H)) for w_idx in range(len(WIN_STARTS))]
-    accum = np.zeros((N_SPVC, SPVC_H, SPVC_W, 3), dtype=np.float32)
-    wsum = np.zeros((N_SPVC, 1, 1, 1), dtype=np.float32)
-    for w_idx, st in enumerate(WIN_STARTS):
-        for j in range(WIN_LEN):
-            g_idx = st + j
-            # Smooth raised-cosine ramp on interior overlapping edges (keep outer start/end weight=1)
-            wt = 1.0
-            if w_idx > 0 and j < 6:
-                wt = min(wt, 0.5 * (1.0 - math.cos(math.pi * (j + 0.5) / 6.0)))
-            if w_idx < len(WIN_STARTS) - 1 and j >= WIN_LEN - 6:
-                rem = WIN_LEN - 1 - j
-                wt = min(wt, 0.5 * (1.0 - math.cos(math.pi * (rem + 0.5) / 6.0)))
-            accum[g_idx] += wins[w_idx][j].astype(np.float32) * wt
-            wsum[g_idx] += wt
-    stitched_81 = [np.clip(accum[i] / np.maximum(wsum[i], 1e-5), 0, 255).round().astype(np.uint8) for i in range(N_SPVC)]
-    write_h264(sdir / f"pandaset_{sid}_cinematic_spvc_world_10fps.mp4", stitched_81, fps=FPS_SPVC_BASE, crf=18)
-
-    # Bidirectional DIS optical-flow 2x synthesis (81 -> 161 frames @ 20fps = 8.05s) + Lanczos 720p + PBR 3D Tesla!
-    logger.info("Running bidirectional DIS optical-flow 2x frame synthesis (81 -> 161 frames @ 20fps)...")
-    spvc_161_lo = interpolate_dis_2x(stitched_81)
-    assert len(spvc_161_lo) == 2 * N_SPVC - 1
-
-    meta = np.load(sdir / "cinematic_meta.npz")
-    ego_sp2x = meta["ego_sp2x"]
-    c2w_sp2x = meta["c2w_sp2x"]
-    deg_sp2x = meta["deg_sp2x"]
-    ca_sp2x = meta["ca_sp2x"]
-
-    tesla_mesh = build_tesla_model3_mesh()
-    K_hd = build_intrinsics(HD_W, HD_H, fov_deg=FOV_X_DEG)
-    spvc_161_hd_world: List[np.ndarray] = []
-    spvc_161_hd_rv: List[np.ndarray] = []
-    for i in tqdm(range(len(spvc_161_lo)), desc=f"PBR-Tesla-SPVC[{sid}]"):
-        w_hd = cv2.resize(spvc_161_lo[i], (HD_W, HD_H), interpolation=cv2.INTER_LANCZOS4)
-        spvc_161_hd_world.append(w_hd)
-        c = w_hd.copy()
-        w2c_wds = np.linalg.inv(c2w_sp2x[i])
-        rasterize_tesla_ego_car(c, ego_sp2x[i], w2c_wds, K_hd, tesla_mesh, ssaa=2, alpha_scale=float(ca_sp2x[i]))
-        spvc_161_hd_rv.append(c)
-
-    write_h264(sdir / f"pandaset_{sid}_cinematic_spvc_world.mp4", spvc_161_hd_world, fps=FPS_SPVC_OUT, crf=18)
-    write_h264(sdir / f"pandaset_{sid}_cinematic_spvc_rv.mp4", spvc_161_hd_rv, fps=FPS_SPVC_OUT, crf=17)
-    save_6beat_storyboard(spvc_161_hd_rv, [], out_root / f"pandaset_{sid}_cinematic_spvc_storyboard.jpg", f"4DGS+SPVC | {sid}")
-
-    # Synchronized Side-by-Side Comparison (Left: Pure 6-Cam 4DGS | Right: 6-Cam 4DGS + SPVC) @ 20fps!
-    d4_frames = read_rgb_video(sdir / f"pandaset_{sid}_cinematic_4dgs_rv.mp4", (800, 450))
-    n_sp = len(spvc_161_hd_rv)
-    sbs: List[np.ndarray] = []
-    for i in range(n_sp):
-        u = i / max(float(n_sp - 1), 1.0)
-        j4 = min(len(d4_frames) - 1, int(round(u * (len(d4_frames) - 1))))
-        _, _, deg, _, tag = eval_choreography(u)
-        left = add_banner(d4_frames[j4], f"Track 1: 6-Cam OmniRe 4DGS | {tag} ({int(round(deg)):3d} deg)")
-        right = add_banner(
-            cv2.resize(spvc_161_hd_rv[i], (800, 450), interpolation=cv2.INTER_AREA),
-            f"Track 2: 6-Cam 4DGS + SPVC | {tag} ({int(round(deg)):3d} deg)",
-        )
-        sbs.append(np.concatenate([left, right], axis=1))
-    write_h264(out_root / f"pandaset_{sid}_cinematic_sbs.mp4", sbs, fps=FPS_SPVC_OUT, crf=18)
-    logger.info("=== ALL_CINEMATIC_ORBIT360_COMPLETE FOR PANDASET %s ===", sid)
-
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--scene", type=int, default=1)
+    ap.add_argument("--scenes", type=int, nargs="+", default=[1])
     ap.add_argument("--stage", choices=["all", "4dgs", "spvc"], default="all")
-    ap.add_argument("--iters", type=int, default=8000)
+    ap.add_argument("--iters", type=int, default=6500)
     ap.add_argument("--downscale", type=int, default=2)
     ap.add_argument("--steps", type=int, default=25)
     ap.add_argument("--work-dir", type=Path, default=Path("/workspace/realityview"))
@@ -813,9 +832,12 @@ def main() -> None:
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     if args.stage in ("all", "4dgs"):
-        run_stage_4dgs(args.scene, args.work_dir, args.out_dir, args.iters, args.downscale)
+        for sid in args.scenes:
+            run_stage_4dgs(sid, args.work_dir, args.out_dir, args.iters, args.downscale)
+            gc.collect()
+            torch.cuda.empty_cache()
     if args.stage in ("all", "spvc"):
-        run_stage_spvc(args.scene, args.out_dir, args.steps)
+        run_stage_spvc_batch(args.scenes, args.out_dir, args.steps)
 
 
 if __name__ == "__main__":
