@@ -185,11 +185,14 @@ def build_tesla_model3_mesh() -> List[MeshLayer]:
     """Construct a sleek sculpted multi-layer Tesla Model 3 Highland fastback ego mesh."""
     layers: List[MeshLayer] = []
 
-    # 1) 4 rounded dark tires
+    # 1) 4 rounded dark tires + metallic 5-spoke-style alloy wheel hubs (clean in 90/270 deg profiles!)
     for wx in [0.02, 2.86]:
-        for wy in [-0.84, 0.84]:
-            wv, wf = _build_cylinder_wheel(wx, wy, 0.33, radius=0.33, width=0.22, n_seg=18)
-            layers.append(MeshLayer(wv, wf, np.array([0.08, 0.09, 0.11]), "wheel", smooth=True))
+        for wy in [-0.86, 0.86]:
+            wv, wf = _build_cylinder_wheel(wx, wy, 0.33, radius=0.33, width=0.23, n_seg=22)
+            layers.append(MeshLayer(wv, wf, np.array([0.09, 0.10, 0.12]), "wheel", smooth=True))
+            # Recessed silver-gunmetal alloy rim hub
+            rv_w, rf_w = _build_cylinder_wheel(wx, wy, 0.33, radius=0.20, width=0.242, n_seg=20)
+            layers.append(MeshLayer(rv_w, rf_w, np.array([0.52, 0.56, 0.62]), "trim", smooth=True))
 
     # 2) Dark aerodynamic rear diffuser & lower rocker skirts
     dv, df = _build_lofted_shell(
@@ -260,9 +263,9 @@ def build_tesla_model3_mesh() -> List[MeshLayer]:
     cv_, cf_ = _build_box(-0.972, -0.92, -0.48, 0.48, 0.755, 0.775)
     layers.append(MeshLayer(cv_, cf_, np.array([0.82, 0.12, 0.12]), "led", smooth=False))
 
-    # 8) Sleek Highland front white DRL/headlight blades (visible during 360-degree orbital fly-around!)
-    for y0, y1 in [(0.44, 0.80), (-0.80, -0.44)]:
-        hv, hf = _build_box(3.52, 3.71, y0, y1, 0.52, 0.57)
+    # 8) Sleek Highland front white DRL/headlight blades fitted FLUSH inside the tapered nose
+    for y0, y1 in [(0.38, 0.70), (-0.70, -0.38)]:
+        hv, hf = _build_box(3.38, 3.58, y0, y1, 0.56, 0.61)
         layers.append(MeshLayer(hv, hf, np.array([0.96, 0.98, 1.00]), "led", smooth=False))
 
     return layers
@@ -353,8 +356,12 @@ def rasterize_tesla_ego_car(
     K: np.ndarray,
     layers: List[MeshLayer],
     ssaa: int = 2,
+    alpha_scale: float = 1.0,
 ) -> None:
     """Render photorealistic per-pixel Phong PBR Tesla Model 3 with 2x SSAA, live-scene IBL & AO shadow."""
+    alpha_scale = float(np.clip(alpha_scale, 0.0, 1.0))
+    if alpha_scale <= 1e-3:
+        return
     H, W = canvas.shape[:2]
     sky_top, sky_hor, road_col = _sample_scene_ibl(canvas)
 
@@ -375,7 +382,7 @@ def rasterize_tesla_ego_car(
             m = np.zeros((H, W), dtype=np.uint8)
             cv2.fillConvexPoly(m, np.round(sh_uv).astype(np.int32), 255)
             m_f = cv2.GaussianBlur(m.astype(np.float32) / 255.0, (blur_k, blur_k), blur_s)
-            a = (m_f * strength)[..., None]
+            a = (m_f * strength * alpha_scale)[..., None]
             canvas[:] = np.clip(canvas.astype(np.float32) * (1.0 - a), 0, 255).astype(np.uint8)
 
     # Compute tight screen-space ROI for fast 2x SSAA per-pixel Phong Z-buffer rasterization
@@ -460,8 +467,13 @@ def rasterize_tesla_ego_car(
 
             sub_y, sub_x = np.nonzero(inside)
             py, px = sub_y + by0, sub_x + bx0
-            # Layer priority slight bias for glass/LED over body shell (eliminates any z-fighting)
-            z_bias = -0.015 if ly.material in ("glass", "led") else 0.0
+            # Layer priority slight bias for glass/LED/wheel over body shell (eliminates z-fighting & wheel-skirt clipping)
+            if ly.material in ("glass", "led"):
+                z_bias = -0.015
+            elif ly.material == "wheel":
+                z_bias = -0.008
+            else:
+                z_bias = 0.0
             z_test = zp + z_bias
             closer = z_test < zbuf[py, px]
             if not closer.any():
@@ -491,18 +503,41 @@ def rasterize_tesla_ego_car(
 
     # Clean 2x SSAA downsample with anti-aliased edge compositing onto canvas
     lo_rgb = cv2.resize(hi_rgb * 255.0, (rw, rh), interpolation=cv2.INTER_AREA)
-    lo_alpha = (cv2.resize(hi_mask, (rw, rh), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0)[..., None]
+    lo_alpha = (cv2.resize(hi_mask, (rw, rh), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0 * alpha_scale)[..., None]
     roi = canvas[v_min:v_max, u_min:u_max].astype(np.float32)
     canvas[v_min:v_max, u_min:u_max] = np.clip(roi * (1.0 - lo_alpha) + lo_rgb * lo_alpha, 0, 255).astype(np.uint8)
 
-    # Refined crimson LED taillight optical bloom
-    tl_ego = np.array([[-0.98, 0.65, 0.765], [-0.98, 0.00, 0.765], [-0.98, -0.65, 0.765]], dtype=np.float64)
-    tl_wds = (R_ego @ tl_ego.T).T + t_ego
-    tl_uv, tl_z = _project_pts(tl_wds, wds_to_cam, K)
-    glow = np.zeros((H, W, 3), dtype=np.float32)
-    for idx_l, (pt, pz) in enumerate(zip(tl_uv, tl_z)):
-        if pz > 0.5:
-            rad = 9 if idx_l != 1 else 5
-            cv2.circle(glow, (int(pt[0]), int(pt[1])), rad, (255, 36, 30), -1)
-    glow = cv2.GaussianBlur(glow, (25, 25), 7.5)
-    canvas[:] = np.clip(canvas.astype(np.float32) + glow * 0.30, 0, 255).astype(np.uint8)
+    # Hemisphere-gated LED optical bloom (NEVER bleeds rear taillights onto front windshield at 180 deg!)
+    ego_fwd_wds = R_ego[:, 0].astype(np.float32)
+    rear_c_wds = (R_ego @ np.array([-0.98, 0.0, 0.765], dtype=np.float64) + t_ego).astype(np.float32)
+    cam_to_rear = cam_pos_wds - rear_c_wds
+    cam_to_rear /= max(float(np.linalg.norm(cam_to_rear)), 1e-6)
+    rear_vis = float(np.dot(cam_to_rear, -ego_fwd_wds))
+    if rear_vis > 0.12:
+        vis_w = min(1.0, (rear_vis - 0.12) / 0.35) * alpha_scale
+        tl_ego = np.array([[-0.98, 0.65, 0.765], [-0.98, 0.00, 0.765], [-0.98, -0.65, 0.765]], dtype=np.float64)
+        tl_wds = (R_ego @ tl_ego.T).T + t_ego
+        tl_uv, tl_z = _project_pts(tl_wds, wds_to_cam, K)
+        glow = np.zeros((H, W, 3), dtype=np.float32)
+        for idx_l, (pt, pz) in enumerate(zip(tl_uv, tl_z)):
+            if pz > 0.5:
+                rad = 8 if idx_l != 1 else 4
+                cv2.circle(glow, (int(pt[0]), int(pt[1])), rad, (255, 36, 30), -1)
+        glow = cv2.GaussianBlur(glow, (25, 25), 7.5)
+        canvas[:] = np.clip(canvas.astype(np.float32) + glow * (0.28 * vis_w), 0, 255).astype(np.uint8)
+
+    front_c_wds = (R_ego @ np.array([3.58, 0.0, 0.58], dtype=np.float64) + t_ego).astype(np.float32)
+    cam_to_front = cam_pos_wds - front_c_wds
+    cam_to_front /= max(float(np.linalg.norm(cam_to_front)), 1e-6)
+    front_vis = float(np.dot(cam_to_front, ego_fwd_wds))
+    if front_vis > 0.18:
+        vis_w = min(1.0, (front_vis - 0.18) / 0.35) * alpha_scale
+        hl_ego = np.array([[3.58, 0.56, 0.58], [3.58, -0.56, 0.58]], dtype=np.float64)
+        hl_wds = (R_ego @ hl_ego.T).T + t_ego
+        hl_uv, hl_z = _project_pts(hl_wds, wds_to_cam, K)
+        glow = np.zeros((H, W, 3), dtype=np.float32)
+        for pt, pz in zip(hl_uv, hl_z):
+            if pz > 0.5:
+                cv2.circle(glow, (int(pt[0]), int(pt[1])), 6, (235, 245, 255), -1)
+        glow = cv2.GaussianBlur(glow, (21, 21), 6.0)
+        canvas[:] = np.clip(canvas.astype(np.float32) + glow * (0.22 * vis_w), 0, 255).astype(np.uint8)
