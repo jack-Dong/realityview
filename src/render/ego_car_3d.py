@@ -260,6 +260,11 @@ def build_tesla_model3_mesh() -> List[MeshLayer]:
     cv_, cf_ = _build_box(-0.972, -0.92, -0.48, 0.48, 0.755, 0.775)
     layers.append(MeshLayer(cv_, cf_, np.array([0.82, 0.12, 0.12]), "led", smooth=False))
 
+    # 8) Sleek Highland front white DRL/headlight blades (visible during 360-degree orbital fly-around!)
+    for y0, y1 in [(0.44, 0.80), (-0.80, -0.44)]:
+        hv, hf = _build_box(3.52, 3.71, y0, y1, 0.52, 0.57)
+        layers.append(MeshLayer(hv, hf, np.array([0.96, 0.98, 1.00]), "led", smooth=False))
+
     return layers
 
 
