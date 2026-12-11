@@ -467,6 +467,8 @@ def run_stage_4dgs(scene_id: int, work_dir: Path, out_root: Path, num_iters: int
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     dataset = DrivingDataset(data_cfg=cfg.data)
+    if not hasattr(dataset.pixel_source, "smpl_human_all"):
+        dataset.pixel_source.smpl_human_all = {}
     num_ts = dataset.num_img_timesteps
 
     trainer = import_str(cfg.trainer.type)(
