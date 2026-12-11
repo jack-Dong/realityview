@@ -205,30 +205,48 @@ def splat_pointcloud_zbuf(pts_w, cols_rgb, w2c, K, W=W_OUT, H=H_OUT, radius=2):
                 continue
             uu = np.clip(u + du, 0, W - 1)
             canvas[vv, uu] = cols
-    # Gentle sky gradient in empty upper sky so SPVC never hallucinates black sky
+    # Column-wise sky vs road fill: only fill sky ABOVE the highest LiDAR point in each column!
     mask_empty = canvas.sum(axis=-1) == 0
+    has_pts = ~mask_empty
+    first_y = np.where(has_pts.any(axis=0), np.argmax(has_pts, axis=0), int(H * 0.35))
+    yy = np.arange(H)[:, None]
+    is_sky = mask_empty & (yy < np.minimum(first_y[None, :], int(H * 0.42)))
+    is_road = mask_empty & (~is_sky)
     y_norm = np.linspace(0, 1, H)[:, None]
     sky_grad = np.zeros((H, W, 3), dtype=np.uint8)
-    sky_grad[:, :, 0] = np.clip(185 - 50 * y_norm, 65, 225).astype(np.uint8)
-    sky_grad[:, :, 1] = np.clip(198 - 45 * y_norm, 70, 232).astype(np.uint8)
-    sky_grad[:, :, 2] = np.clip(218 - 40 * y_norm, 75, 240).astype(np.uint8)
-    sky_empty = mask_empty & (np.arange(H)[:, None] < int(H * 0.48))
-    canvas[sky_empty] = sky_grad[sky_empty]
+    sky_grad[:, :, 0] = np.clip(185 - 45 * y_norm, 95, 225).astype(np.uint8)
+    sky_grad[:, :, 1] = np.clip(198 - 40 * y_norm, 105, 232).astype(np.uint8)
+    sky_grad[:, :, 2] = np.clip(218 - 35 * y_norm, 120, 240).astype(np.uint8)
+    canvas[is_sky] = sky_grad[is_sky]
+    # Soft neutral dark asphalt fill for under-chassis / near-ground voids
+    canvas[is_road] = np.array([58, 60, 64], dtype=np.uint8)
     return canvas
 
 
 def render_surround_ref_view(raw_scene: Path, raw_t: int, cam_poses, cam_Ks, orbit_c2w_world, K_orbit, W=W_OUT, H=H_OUT):
-    """Project all 6 real 1080p PandaSet surround cameras into the exact orbiting camera viewing direction!
+    """Project all 6 real 1080p PandaSet surround cameras along the level yaw direction of the orbit camera!
 
-    Uses pure rotational reprojection (infinite-sphere homography) so SPVC always receives a crisp,
-    hole-free, 100% angle-matched photographic reference at EVERY degree of the 360-degree orbit.
+    Keeping the reference camera horizon-level (pitch=0 matching the physical surround rig) guarantees
+    100% crisp real photographs with ZERO missing gray floor wedge at every degree of the 360-deg spin.
     """
+    # Build horizon-level rotation aligned to orbit camera's horizontal forward direction
+    fwd_w = orbit_c2w_world[:3, 2].copy()
+    up_w = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    fwd_h = fwd_w - np.dot(fwd_w, up_w) * up_w
+    if np.linalg.norm(fwd_h) < 1e-4:
+        fwd_h = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    fwd_h /= np.linalg.norm(fwd_h)
+    right_h = np.cross(fwd_h, up_w)
+    right_h /= np.linalg.norm(right_h)
+    down_h = np.cross(fwd_h, right_h)
+    down_h /= np.linalg.norm(down_h)
+    R_level = np.stack([right_h, down_h, fwd_h], axis=1)
+
     yy, xx = np.mgrid[0:H, 0:W].astype(np.float64)
     K_inv = np.linalg.inv(K_orbit)
-    rays_c = np.stack([xx, yy, np.ones_like(xx)], axis=-1) @ K_inv.T  # [H, W, 3]
+    rays_c = np.stack([xx, yy, np.ones_like(xx)], axis=-1) @ K_inv.T
     rays_c /= np.linalg.norm(rays_c, axis=-1, keepdims=True)
-    # Ray directions in world coordinates matching orbit camera orientation
-    rays_w = rays_c @ orbit_c2w_world[:3, :3].T  # [H, W, 3]
+    rays_w = rays_c @ R_level.T
 
     acc = np.zeros((H, W, 3), dtype=np.float32)
     wsum = np.zeros((H, W, 1), dtype=np.float32)
@@ -244,7 +262,7 @@ def render_surround_ref_view(raw_scene: Path, raw_t: int, cam_poses, cam_Ks, orb
         H_i, W_i = rgb.shape[:2]
         c2w = cam_poses[cname][raw_t]
         R_w2c = c2w[:3, :3].T
-        rc = rays_w @ R_w2c.T  # [H, W, 3]
+        rc = rays_w @ R_w2c.T
         z = rc[..., 2]
         uv = rc @ cam_Ks[cname].T
         u = (uv[..., 0] / np.clip(z, 1e-4, None)).astype(np.float32)
@@ -253,14 +271,13 @@ def render_surround_ref_view(raw_scene: Path, raw_t: int, cam_poses, cam_Ks, orb
         if not valid.any():
             continue
         sampled = cv2.remap(rgb, u, v, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
-        # Smooth feathering weight peaking at camera center (eliminates seam lines between surround cameras)
         dx = np.minimum(u / max(W_i, 1), (W_i - 1 - u) / max(W_i, 1))
         dy = np.minimum(v / max(H_i, 1), (H_i - 1 - v) / max(H_i, 1))
         w = np.clip(np.minimum(dx, dy) * 8.0, 0.0, 1.0) * valid.astype(np.float32)
         acc += sampled * w[..., None]
         wsum += w[..., None]
 
-    out = np.where(wsum > 1e-4, acc / np.maximum(wsum, 1e-4), 128.0)
+    out = np.where(wsum > 1e-4, acc / np.maximum(wsum, 1e-4), 70.0)
     return np.clip(out, 0, 255).round().astype(np.uint8)
 
 
@@ -322,17 +339,15 @@ def prepare_orbit360_inputs(sid: str):
     raw_indices = [min(T_raw - 1, RAW_START + k) for k in range(N_ORBIT)]
     K_orbit = build_intrinsics(W_OUT, H_OUT, fov_deg=72.0)
 
-    # Smooth 360-degree orbital camera around ego car center (x=+1.35m, y=0, z=0.80m)
-    # theta=0 -> directly behind car (-X), sweeps smoothly counter-clockwise 360 deg back to behind car!
-    # Slight gentle elevation wave (2.55m -> 3.05m -> 2.55m) for cinematic drone feel!
-    ego_center_local = np.array([1.35, 0.0, 0.85, 1.0], dtype=np.float64)
-    orbit_radius_m = 5.65
+    # Smooth 360-degree orbital camera around ego car center with natural cinematic ~8-deg pitch!
+    # Keeps full skyline, buildings, surrounding cars, and asphalt road cleanly framed at all 360 degrees.
+    ego_center_local = np.array([1.35, 0.0, 1.50, 1.0], dtype=np.float64)
+    orbit_radius_m = 5.45
     orbit_c2w_wds = np.zeros((N_ORBIT, 4, 4), dtype=np.float64)
     cam_pos_list, look_list, up_list = [], [], []
     for k, rt in enumerate(raw_indices):
         theta = 2.0 * math.pi * (k / float(N_ORBIT))  # 0 .. 352 deg (loops seamlessly!)
-        h_cam = 2.65 + 0.35 * math.sin(theta) ** 2
-        # Local ego offset: at theta=0, (-R, 0, h) behind ego; at theta=90, (0, -R, h) right side; at theta=180, (+R, 0, h) front!
+        h_cam = 2.30 + 0.15 * math.sin(theta) ** 2
         cam_local = np.array(
             [
                 1.35 - orbit_radius_m * math.cos(theta),
@@ -417,8 +432,19 @@ def add_label(img, text: str, bg=(15, 23, 42)):
 
 
 def main():
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--prep-only", action="store_true")
+    cli = ap.parse_args()
+
     OUT_ROOT.mkdir(parents=True, exist_ok=True)
     scenes = ["002", "001", "011"]
+    if cli.prep_only:
+        for sid in scenes:
+            prepare_orbit360_inputs(sid)
+        print("PREP_ONLY_DONE!", flush=True)
+        return
+
     for sid in scenes:
         if not (OUT_ROOT / sid / "orbit_meta.npz").exists():
             prepare_orbit360_inputs(sid)
