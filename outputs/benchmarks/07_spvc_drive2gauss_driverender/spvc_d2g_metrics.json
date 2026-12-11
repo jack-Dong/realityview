@@ -1,0 +1,170 @@
+{
+  "001": {
+    "baseline_v16_4dgs": {
+      "flow_warp_l1": 0.01349,
+      "hf_boiling_l1": 0.00801,
+      "laplacian_sharpness": 177.69,
+      "psnr_vs_v16": null,
+      "ssim_vs_v16": 1.0
+    },
+    "raw_drive2gauss_4dgs": {
+      "flow_warp_l1": 0.01296,
+      "hf_boiling_l1": 0.00692,
+      "laplacian_sharpness": 79.32,
+      "psnr_vs_v16": 14.617,
+      "ssim_vs_v16": 0.5833
+    },
+    "raw_lidar_proj_driverender": {
+      "flow_warp_l1": 0.03657,
+      "hf_boiling_l1": 0.03033,
+      "laplacian_sharpness": 3193.69,
+      "psnr_vs_v16": 13.718,
+      "ssim_vs_v16": 0.3644
+    },
+    "route_c1_v16_panoptic": {
+      "flow_warp_l1": 0.01564,
+      "hf_boiling_l1": 0.00925,
+      "laplacian_sharpness": 139.21,
+      "psnr_vs_v16": 20.545,
+      "ssim_vs_v16": 0.6683,
+      "infer_time_sec": 686.16,
+      "fps": 0.036
+    },
+    "route_d_drive2gauss_spvc": {
+      "flow_warp_l1": 0.01511,
+      "hf_boiling_l1": 0.00923,
+      "laplacian_sharpness": 152.35,
+      "psnr_vs_v16": 17.739,
+      "ssim_vs_v16": 0.583,
+      "infer_time_sec": 694.77,
+      "fps": 0.036
+    },
+    "route_e_driverender_lite_spvc": {
+      "flow_warp_l1": 0.0151,
+      "hf_boiling_l1": 0.00934,
+      "laplacian_sharpness": 158.77,
+      "psnr_vs_v16": 17.256,
+      "ssim_vs_v16": 0.5764,
+      "infer_time_sec": 689.8,
+      "fps": 0.036
+    }
+  },
+  "002": {
+    "baseline_v16_4dgs": {
+      "flow_warp_l1": 0.00984,
+      "hf_boiling_l1": 0.0066,
+      "laplacian_sharpness": 303.76,
+      "psnr_vs_v16": null,
+      "ssim_vs_v16": 1.0
+    },
+    "raw_drive2gauss_4dgs": {
+      "flow_warp_l1": 0.00952,
+      "hf_boiling_l1": 0.00629,
+      "laplacian_sharpness": 199.36,
+      "psnr_vs_v16": 13.786,
+      "ssim_vs_v16": 0.5472
+    },
+    "raw_lidar_proj_driverender": {
+      "flow_warp_l1": 0.02081,
+      "hf_boiling_l1": 0.01865,
+      "laplacian_sharpness": 2545.87,
+      "psnr_vs_v16": 14.842,
+      "ssim_vs_v16": 0.3341
+    },
+    "route_c1_v16_panoptic": {
+      "flow_warp_l1": 0.01291,
+      "hf_boiling_l1": 0.00991,
+      "laplacian_sharpness": 410.64,
+      "psnr_vs_v16": 17.139,
+      "ssim_vs_v16": 0.5274,
+      "infer_time_sec": 0.0,
+      "fps": null
+    },
+    "route_c1_v16_pbr_ego_fused": {
+      "flow_warp_l1": 0.01297,
+      "hf_boiling_l1": 0.00993,
+      "laplacian_sharpness": 406.81,
+      "psnr_vs_v16": 17.181,
+      "ssim_vs_v16": 0.5278,
+      "infer_time_sec": 0.0,
+      "fps": null
+    },
+    "route_c2_v16_structured": {
+      "flow_warp_l1": 0.01224,
+      "hf_boiling_l1": 0.00896,
+      "laplacian_sharpness": 373.17,
+      "psnr_vs_v16": 17.03,
+      "ssim_vs_v16": 0.535,
+      "infer_time_sec": 0.0,
+      "fps": null
+    },
+    "route_d_drive2gauss_spvc": {
+      "flow_warp_l1": 0.01129,
+      "hf_boiling_l1": 0.00887,
+      "laplacian_sharpness": 397.43,
+      "psnr_vs_v16": 16.392,
+      "ssim_vs_v16": 0.5012,
+      "infer_time_sec": 719.26,
+      "fps": 0.035
+    },
+    "route_e_driverender_lite_spvc": {
+      "flow_warp_l1": 0.01152,
+      "hf_boiling_l1": 0.00911,
+      "laplacian_sharpness": 401.62,
+      "psnr_vs_v16": 16.824,
+      "ssim_vs_v16": 0.5174,
+      "infer_time_sec": 704.76,
+      "fps": 0.035
+    }
+  },
+  "011": {
+    "baseline_v16_4dgs": {
+      "flow_warp_l1": 0.01312,
+      "hf_boiling_l1": 0.00831,
+      "laplacian_sharpness": 297.0,
+      "psnr_vs_v16": null,
+      "ssim_vs_v16": 1.0
+    },
+    "raw_drive2gauss_4dgs": {
+      "flow_warp_l1": 0.01469,
+      "hf_boiling_l1": 0.00836,
+      "laplacian_sharpness": 164.43,
+      "psnr_vs_v16": 13.375,
+      "ssim_vs_v16": 0.564
+    },
+    "raw_lidar_proj_driverender": {
+      "flow_warp_l1": 0.02702,
+      "hf_boiling_l1": 0.02364,
+      "laplacian_sharpness": 3290.88,
+      "psnr_vs_v16": 14.383,
+      "ssim_vs_v16": 0.4533
+    },
+    "route_c1_v16_panoptic": {
+      "flow_warp_l1": 0.01311,
+      "hf_boiling_l1": 0.00891,
+      "laplacian_sharpness": 286.84,
+      "psnr_vs_v16": 19.175,
+      "ssim_vs_v16": 0.6656,
+      "infer_time_sec": 706.15,
+      "fps": 0.035
+    },
+    "route_d_drive2gauss_spvc": {
+      "flow_warp_l1": 0.01307,
+      "hf_boiling_l1": 0.00897,
+      "laplacian_sharpness": 322.36,
+      "psnr_vs_v16": 16.046,
+      "ssim_vs_v16": 0.5633,
+      "infer_time_sec": 706.0,
+      "fps": 0.035
+    },
+    "route_e_driverender_lite_spvc": {
+      "flow_warp_l1": 0.01359,
+      "hf_boiling_l1": 0.00903,
+      "laplacian_sharpness": 314.03,
+      "psnr_vs_v16": 16.076,
+      "ssim_vs_v16": 0.5618,
+      "infer_time_sec": 671.36,
+      "fps": 0.037
+    }
+  }
+}
