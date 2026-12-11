@@ -203,22 +203,23 @@ def main():
     torch.cuda.empty_cache()
     print(f"SPVC Pipeline + LoRAs + CameraPoseEncoder READY in {time.time()-t_load:.1f}s | RSS={rss_gb():.2f} GB", flush=True)
 
-    # Ordered queue: PandaSet 002 hero 5-way comparison FIRST, then 001 & 011 core 3-way routes!
+    # Ordered queue: PandaSet 002 hero comparison FIRST, then 001 & 011 core 3-way routes!
+    # Note: Clean Panoptic-Fix (control + front_cam ref) avoids wireframe bleed on PandaSet (no nuScenes HDMap) and runs 1.5x faster!
     jobs = [
         # --- PandaSet 002 ---
         ("002", "route_c1_v16_panoptic", "v16_chase_25f.mp4", False, False),
         ("002", "route_c1_v16_pbr_ego_fused", "v16_chase_pbr_ego_25f.mp4", False, True),
         ("002", "route_c2_v16_structured", "v16_chase_25f.mp4", True, False),
-        ("002", "route_d_drive2gauss_spvc", "d2g_chase_25f.mp4", True, False),
-        ("002", "route_e_driverender_lite_spvc", "lidar_proj_chase_25f.mp4", True, False),
+        ("002", "route_d_drive2gauss_spvc", "d2g_chase_25f.mp4", False, False),
+        ("002", "route_e_driverender_lite_spvc", "lidar_proj_chase_25f.mp4", False, False),
         # --- PandaSet 001 ---
-        ("001", "route_c2_v16_structured", "v16_chase_25f.mp4", True, False),
-        ("001", "route_d_drive2gauss_spvc", "d2g_chase_25f.mp4", True, False),
-        ("001", "route_e_driverender_lite_spvc", "lidar_proj_chase_25f.mp4", True, False),
+        ("001", "route_c1_v16_panoptic", "v16_chase_25f.mp4", False, False),
+        ("001", "route_d_drive2gauss_spvc", "d2g_chase_25f.mp4", False, False),
+        ("001", "route_e_driverender_lite_spvc", "lidar_proj_chase_25f.mp4", False, False),
         # --- PandaSet 011 ---
-        ("011", "route_c2_v16_structured", "v16_chase_25f.mp4", True, False),
-        ("011", "route_d_drive2gauss_spvc", "d2g_chase_25f.mp4", True, False),
-        ("011", "route_e_driverender_lite_spvc", "lidar_proj_chase_25f.mp4", True, False),
+        ("011", "route_c1_v16_panoptic", "v16_chase_25f.mp4", False, False),
+        ("011", "route_d_drive2gauss_spvc", "d2g_chase_25f.mp4", False, False),
+        ("011", "route_e_driverender_lite_spvc", "lidar_proj_chase_25f.mp4", False, False),
     ]
 
     all_metrics = {"001": {}, "002": {}, "011": {}}
@@ -297,7 +298,7 @@ def main():
         pdir = PREP_ROOT / sid
         sdir = OUT_ROOT / sid
         tl = read_rgb_cv2(pdir / "v16_chase_25f.mp4")
-        tr = read_rgb_cv2(sdir / "route_c2_v16_structured.mp4")
+        tr = read_rgb_cv2(sdir / "route_c1_v16_panoptic.mp4")
         bl = read_rgb_cv2(sdir / "route_d_drive2gauss_spvc.mp4")
         br = read_rgb_cv2(sdir / "route_e_driverender_lite_spvc.mp4")
         grid_frs = []
@@ -305,7 +306,7 @@ def main():
             top = np.concatenate(
                 [
                     add_label(tl[k], f"Baseline: v16 Pure 4DGS | PandaSet {sid}"),
-                    add_label(tr[k], "Route C2: v16 4DGS + SPVC (14B Structured)"),
+                    add_label(tr[k], "Route C: v16 4DGS + SPVC (Wan2.2-14B)"),
                 ],
                 axis=1,
             )
