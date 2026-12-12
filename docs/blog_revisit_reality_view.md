@@ -1,7 +1,5 @@
 # 再战 Reality View
 
-> 本文是上一篇[《烧干了我的 Colab 积分，迭代 16 个版本后，我才明白马斯克为什么在车端抛弃 4DGS》](./blog_tesla_reality_view.md)的续篇。
-
 上一篇文章发出去以后，本来我都打算歇一阵子、给钱包回回血了。
 
 结果没过两天，在小红书刷到了 **SPVC** 原作者自己复现的 Reality View 片段，画面稳得让人眼馋；顺着上一篇的评论区聊下去，又有几位大佬指点可以试试 **DriveRender**、前馈高斯 **Drive2Gauss** 这些思路。
@@ -131,7 +129,6 @@
 ### 本文代码与参考项目
 
 - **完整实验代码、360° 运镜脚本与全部实测指标**：[github.com/jack-Dong/realityview](https://github.com/jack-Dong/realityview)
-- **上一篇回顾**：[《烧干了我的 Colab 积分，迭代 16 个版本后，我才明白马斯克为什么在车端抛弃 4DGS》](./blog_tesla_reality_view.md)
 - **本篇涉及的主要开源项目**：
   - [SPVC（驾驶场景结构化与全景视频修复）](https://github.com/Li00147/SPVC)
   - [Wan2.2-Fun-A14B-Control](https://huggingface.co/alibaba-pai/Wan2.2-Fun-A14B-Control)
