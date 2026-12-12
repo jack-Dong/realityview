@@ -167,6 +167,7 @@
 本文全部实验代码、16 个版本的演进脚本、实测指标 JSON 以及动图与对比视频合成工具均已开源，欢迎自取：
 
 - **本文完整实验仓库**：[github.com/jack-Dong/realityview](https://github.com/jack-Dong/realityview)
+- **续篇直达**：[《再战 Reality View》](./blog_revisit_reality_view.md)（实测 SPVC 14B、Drive2Gauss、零 4DGS 点云投影与 360° 环绕运镜）
 - **文中评测与参考的开源项目**：
   - [DGGT（小米汽车 / 清华 AIR）](https://github.com/xiaomi-research/dggt)
   - [OmniRe / DriveStudio](https://github.com/ziyc/drivestudio)
