@@ -30,7 +30,7 @@
 - **Baseline**：上一篇的 `v16` 纯因果在线 4DGS（无扩散修补）；
 - **Route C（重几何）**：`v16 4DGS + SPVC`；
 - **Route D（前馈免训练）**：**`Drive2Gauss`**（直接前馈生成高斯，免逐场景优化）`+ SPVC`；
-- **Route E（彻底零 4DGS）**：**`DriveRender-Lite`**（直接拿 64 线激光雷达彩色点云投影出图，**全程零 4DGS**）`+ SPVC`。
+- **Route E（彻底零 4DGS）**：**`DriveRender-Lite`**（注：DriveRender 官方未开源，此处是我们按其「抛弃 4DGS、直接用彩色点云投影喂视频扩散」的核心思路自研的极简平替版——用 6 路相机给 64 线激光雷达上色、按 3D 框动静分离后直接投影出图，**全程零 4DGS**）`+ SPVC`。
 
 不卖关子，直接看 **PandaSet `002`** 的四宫格同步动图：
 
